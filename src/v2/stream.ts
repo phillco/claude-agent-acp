@@ -45,7 +45,7 @@ import { RetractedToolCalls } from "../tool-calls/retracted.js";
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { AcpToolCallRenderer, progressToolCallId, V2_CANCELLED } from "../tool-calls/renderer.js";
 import { changedTaskPlanEntries, unregisterHookCallback, type TaskState } from "../tools.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import { recordStreamedBlock, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { forkCursorUpdate, hasForkCursor } from "../session-cursors.js";
 import { replayClear, type V2UpdateTranslator } from "./update-translator.js";
 
@@ -167,7 +167,7 @@ export class SessionOutput {
       // interrupt cut short, leaves its record behind.
       this.streamedBlocks.length = 0;
     }
-    recordStreamedDelta(this.streamedBlocks, message.event);
+    const textBlockStart = recordStreamedBlock(this.streamedBlocks, message.event);
     this.emit(
       streamEventToAcpNotifications(
         message,
@@ -181,6 +181,7 @@ export class SessionOutput {
           emittedToolCalls: this.emittedToolCalls,
           toolCallFields: this.toolCallFields,
           messageId: this.streamingMessageId,
+          textBlockStart,
           streamedToolInputs: this.streamedToolInputs,
         },
       ),
@@ -209,17 +210,21 @@ export class SessionOutput {
       if (block.type === "tool_use") this.dispatched.add(block.id);
     }
     const ownText = message.parent_tool_use_id === null || this.subagent;
-    const content = ownText
+    const remainder = ownText
       ? unstreamedRemainder(message.message.content, this.streamedBlocks)
-      : message.message.content.filter(
-          (block) => block.type !== "text" && block.type !== "thinking",
-        );
+      : undefined;
+    const content =
+      remainder?.content ??
+      message.message.content.filter((block) => block.type !== "text" && block.type !== "thinking");
     if (ownText) this.streamedBlocks.length = 0;
     if (this.stoppedWork(message)) return;
     for (const block of message.message.content) {
       this.closeUnanswered(message.parent_tool_use_id, block, message.message.id || undefined);
     }
-    this.content(content, "assistant", message.parent_tool_use_id, { messageId });
+    this.content(content, "assistant", message.parent_tool_use_id, {
+      messageId,
+      continuedText: remainder?.continuedText,
+    });
   }
 
   /**
@@ -509,6 +514,7 @@ export class SessionOutput {
     parentToolUseId: string | null,
     options: {
       messageId?: string;
+      continuedText?: ReadonlySet<object>;
       toolUseResult?: unknown;
       toolResultMeta?: unknown;
       cancelled?: boolean;

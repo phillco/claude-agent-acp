@@ -2222,6 +2222,7 @@ describe("ACP v2 prompts", () => {
         sessionUpdate: "agent_message_chunk",
         messageId: "msg_answer",
         content: { type: "text", text: "Hello!" },
+        _meta: { claudeCode: { textBlockStart: true } },
       },
     ]);
     expect(client.updates("state_update").at(-1)).toMatchObject({
@@ -3083,7 +3084,7 @@ describe("ACP v2 prompts", () => {
         transcriptEntry("assistant", randomUUID(), {
           id: "msg_answer",
           role: "assistant",
-          content: text("Hello!"),
+          content: [...text("Hello!"), ...text("Second block.")],
         }),
       ] as unknown as Awaited<ReturnType<typeof getSessionMessages>>);
       const before = client.sessionUpdates.length;
@@ -3102,6 +3103,13 @@ describe("ACP v2 prompts", () => {
           sessionUpdate: "agent_message_chunk",
           messageId: "msg_answer",
           content: text("Hello!")[0],
+          _meta: { claudeCode: { textBlockStart: true } },
+        },
+        {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "msg_answer",
+          content: text("Second block.")[0],
+          _meta: { claudeCode: { textBlockStart: true } },
         },
         { sessionUpdate: "replay_complete" },
         // The current foreground state, after the replay and before the response.
@@ -3302,7 +3310,7 @@ describe("ACP v2 prompts", () => {
     ]);
   });
 
-  it("sends the tail of a text block whose stream was cut short from the consolidated message", async () => {
+  it("marks adjacent text blocks and preserves the boundary when a block has an assembled tail", async () => {
     scriptTurns(async function* (options) {
       yield stream(options, {
         type: "message_start",
@@ -3318,8 +3326,20 @@ describe("ACP v2 prompts", () => {
         index: 0,
         delta: { type: "text_delta", text: "Here is" },
       });
-      // The stream loses the rest of the block, and the consolidated message holds it.
-      yield assistantText(options, "Here is the answer.");
+      // Claude Code consolidates each block separately under the same API message ID.
+      yield assistantText(options, "Here is", "msg_answer");
+      yield stream(options, { type: "content_block_stop", index: 0 });
+      yield stream(options, {
+        type: "content_block_start",
+        index: 1,
+        content_block: { type: "text", text: "" },
+      });
+      yield stream(options, {
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "text_delta", text: "And this" },
+      });
+      yield assistantText(options, "And this is the answer.", "msg_answer");
       yield result(options);
     });
     const client = v2Client();
@@ -3335,10 +3355,16 @@ describe("ACP v2 prompts", () => {
       client.updates("agent_message_chunk").map((update) => ({
         messageId: update.messageId,
         text: (update.content as { text: string }).text,
+        meta: update._meta,
       })),
     ).toEqual([
-      { messageId: "msg_answer", text: "Here is" },
-      { messageId: "msg_answer", text: " the answer." },
+      { messageId: "msg_answer", text: "Here is", meta: { claudeCode: { textBlockStart: true } } },
+      { messageId: "msg_answer", text: "And this", meta: { claudeCode: { textBlockStart: true } } },
+      {
+        messageId: "msg_answer",
+        text: " is the answer.",
+        meta: { claudeCode: { textBlockStart: false } },
+      },
     ]);
   });
 

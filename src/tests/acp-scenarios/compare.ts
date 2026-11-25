@@ -182,6 +182,29 @@ function updateOf(record: Recorded): Json | undefined {
   return (record.payload as { update: Json }).update;
 }
 
+/** Older adapters sent the same chunks without the optional block boundary. */
+function withoutTextBlockStart(record: Recorded): Recorded {
+  const update = updateOf(record);
+  const meta = update?._meta as Json | undefined;
+  const claudeCode = meta?.claudeCode as Json | undefined;
+  if (
+    update?.sessionUpdate !== "agent_message_chunk" ||
+    !meta ||
+    !claudeCode ||
+    !("textBlockStart" in claudeCode)
+  ) {
+    return record;
+  }
+  const rest = without(claudeCode, "textBlockStart");
+  const remainingMeta = Object.keys(rest).length
+    ? { ...meta, claudeCode: rest }
+    : without(meta, "claudeCode");
+  const chunk = Object.keys(remainingMeta).length
+    ? { ...update, _meta: remainingMeta }
+    : without(update, "_meta");
+  return { ...record, payload: { ...(record.payload as Json), update: chunk } } as Recorded;
+}
+
 /** Changes only a baseline tool call's title, not its name or raw input. */
 function withMcpToolTitle(record: Recorded): Recorded {
   if (record.kind !== "sessionUpdate" && record.kind !== "requestPermission") return record;
@@ -323,20 +346,22 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       return !(update?.sessionUpdate === "session_info_update" && Object.keys(update).length === 1);
     });
   const current = withoutSandboxNetworkSettlements(
-    traffic.map((record) =>
-      withoutClaudeCodeCapability(
-        withoutAgentCapability(
+    traffic
+      .map(withoutTextBlockStart)
+      .map((record) =>
+        withoutClaudeCodeCapability(
           withoutAgentCapability(
-            withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
-            "auth",
-            "status",
+            withoutAgentCapability(
+              withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
+              "auth",
+              "status",
+            ),
+            "mcpCapabilities",
+            "acp",
           ),
-          "mcpCapabilities",
-          "acp",
+          "queuedPromptCancel",
         ),
-        "queuedPromptCancel",
       ),
-    ),
   );
   const violations: string[] = [];
   const state = new Map<string, Map<string, string>>();

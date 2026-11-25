@@ -18073,7 +18073,7 @@ describe("assembled assistant text fallback", () => {
     };
   }
 
-  function textDelta(text: string) {
+  function textDelta(text: string, index = 0) {
     return {
       type: "stream_event" as const,
       parent_tool_use_id: null,
@@ -18081,7 +18081,7 @@ describe("assembled assistant text fallback", () => {
       session_id: "test-session",
       event: {
         type: "content_block_delta" as const,
-        index: 0,
+        index,
         delta: { type: "text_delta" as const, text },
       },
     };
@@ -18314,24 +18314,39 @@ describe("assembled assistant text fallback", () => {
     expect(thoughtChunkTexts(updates)).toEqual(["private reasoning"]);
   });
 
-  it("forwards only the un-streamed remainder when the stream is cut short mid-block", async () => {
+  it("marks adjacent text blocks and keeps an assembled tail in its streamed block", async () => {
     const { agent, updates } = createMockAgentWithCapture();
-    // The stream stops partway ("hello ") but the consolidated message carries
-    // the whole block ("hello world"). The streamed prefix must not be re-sent,
-    // and the un-streamed tail must still reach the client — dropping the whole
-    // assembled block would truncate the answer to "hello ".
     injectSession(agent, [
       messageStart("msg-partial"),
-      textDelta("hello "),
-      assistantMessage("msg-partial", [{ type: "text", text: "hello world" }]),
+      textDelta("First "),
+      textDelta("block."),
+      textDelta("Second ", 1),
+      assistantMessage("msg-partial", [
+        { type: "text", text: "First block." },
+        { type: "text", text: "Second block." },
+        { type: "text", text: "Third block, assembled only." },
+      ]),
       result(),
       idle,
     ]);
 
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
-    // The streamed prefix, then just the tail from the consolidated message.
-    expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
+    expect(
+      updates
+        .filter(({ update }) => update.sessionUpdate === "agent_message_chunk")
+        .map(({ update }) => [
+          update.messageId,
+          update.content.text,
+          update._meta.claudeCode.textBlockStart,
+        ]),
+    ).toEqual([
+      ["msg-partial", "First ", true],
+      ["msg-partial", "block.", false],
+      ["msg-partial", "Second ", true],
+      ["msg-partial", "block.", false],
+      ["msg-partial", "Third block, assembled only.", true],
+    ]);
   });
 
   it("dedupes streamed text even when the consolidated message carries a different id", async () => {
@@ -30823,7 +30838,7 @@ describe("streamEventToAcpNotifications", () => {
     expect(errors).toEqual([]);
   });
 
-  it("attaches the supplied messageId to streamed text chunks", () => {
+  it("attaches the message ID and continuation flag to streamed text chunks", () => {
     const messageId = randomUUID();
     const message = {
       type: "stream_event",
@@ -30839,6 +30854,7 @@ describe("streamEventToAcpNotifications", () => {
 
     const result = streamEventToAcpNotifications(message, "test", {}, {} as AcpClient, console, {
       messageId,
+      textBlockStart: false,
     });
 
     expect(result).toEqual([
@@ -30848,6 +30864,7 @@ describe("streamEventToAcpNotifications", () => {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "hello" },
           messageId,
+          _meta: { claudeCode: { textBlockStart: false } },
         },
       },
     ]);

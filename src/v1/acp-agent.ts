@@ -439,7 +439,7 @@ import {
 } from "../context-window.js";
 import { isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import { recordStreamedBlock, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { subagentHookOptions } from "../subagent-configuration.js";
 
 import type { AcpClient } from "../acp-client.js";
@@ -6576,7 +6576,10 @@ export class ClaudeAcpAgent {
             // already reached the client as chunks and forward only the
             // remainder. Each stream (top level or one subagent) keeps its own
             // record, so a subagent cannot attribute content to another stream.
-            recordStreamedDelta(streamedBlocksOf(message.parent_tool_use_id), message.event);
+            const textBlockStart = recordStreamedBlock(
+              streamedBlocksOf(message.parent_tool_use_id),
+              message.event,
+            );
             // The stream sees a tool_use first, so the tool's PostToolUse hook
             // is registered here, and publishes through this client: a
             // subagent's hook update must reach the child session too.
@@ -6595,6 +6598,7 @@ export class ClaudeAcpAgent {
                 emittedToolCalls: session.emittedToolCalls,
                 toolCallFields: toolCallFieldsOf(session),
                 messageId: currentStreamMessageId,
+                textBlockStart,
                 streamedToolInputs,
               },
             )) {
@@ -6980,6 +6984,7 @@ export class ClaudeAcpAgent {
             }
 
             let content: typeof message.message.content;
+            let continuedText: ReadonlySet<object> | undefined;
             let toolUseResult = message.type === "user" ? message.tool_use_result : undefined;
             if (
               message.type === "assistant" &&
@@ -6991,7 +6996,7 @@ export class ClaudeAcpAgent {
               // reset the record of the stream so the next message starts
               // fresh.
               const streamed = streamedBlocksOf(message.parent_tool_use_id);
-              content = unstreamedRemainder(message.message.content, streamed);
+              ({ content, continuedText } = unstreamedRemainder(message.message.content, streamed));
               streamed.length = 0;
               droppedStreams.delete(message.parent_tool_use_id ?? "");
             } else if (message.type === "assistant") {
@@ -7122,6 +7127,7 @@ export class ClaudeAcpAgent {
                 emittedToolCalls: session.emittedToolCalls,
                 toolCallFields: toolCallFieldsOf(session),
                 messageId: messageIdForGrouping(message),
+                continuedText,
                 toolUseResult,
                 // On the wire since CLI 2.1.216 but not in SDKUserMessage's
                 // type, hence the cast. Validated by parseToolResultMeta.

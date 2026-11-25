@@ -8,34 +8,32 @@ import type { SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk"
 /** Text or thinking that streamed live as deltas, accumulated per block. */
 export type StreamedBlock = { index: number; type: "text" | "thinking"; text: string };
 
-/**
- * Records the text or thinking that `event` streamed in `streamedBlocks`.
- * Contiguous deltas of the same block (same index and type) extend the
- * current entry; anything else opens a new one. Other events change nothing.
- */
-export function recordStreamedDelta(
+/** Records streamed text or thinking, including any nonempty block start.
+ * Returns true for the first visible chunk of a block. */
+export function recordStreamedBlock(
   streamedBlocks: StreamedBlock[],
   event: SDKPartialAssistantMessage["event"],
-): void {
-  if (event.type !== "content_block_delta") return;
-  const delta = event.delta;
+): boolean {
+  if (event.type !== "content_block_start" && event.type !== "content_block_delta") return false;
+  const block = event.type === "content_block_start" ? event.content_block : event.delta;
   const chunk =
-    delta.type === "text_delta"
-      ? { type: "text" as const, text: delta.text }
-      : delta.type === "thinking_delta"
-        ? { type: "thinking" as const, text: delta.thinking }
+    block.type === "text" || block.type === "text_delta"
+      ? { type: "text" as const, text: block.text }
+      : block.type === "thinking" || block.type === "thinking_delta"
+        ? { type: "thinking" as const, text: block.thinking }
         : undefined;
   // Skip empty deltas (some gateways emit empty thinking chunks — #793):
   // appending "" is a no-op, but pushing a "" entry would create a block the
   // `text.length > 0` guard of `unstreamedRemainder` can never consume,
   // stalling the diff cursor and re-emitting the next block as a duplicate.
-  if (!chunk?.text) return;
+  if (!chunk?.text) return false;
   const last = streamedBlocks[streamedBlocks.length - 1];
   if (last && last.index === event.index && last.type === chunk.type) {
     last.text += chunk.text;
-  } else {
-    streamedBlocks.push({ index: event.index, type: chunk.type, text: chunk.text });
+    return false;
   }
+  streamedBlocks.push({ index: event.index, type: chunk.type, text: chunk.text });
+  return true;
 }
 
 /**
@@ -52,12 +50,13 @@ export function recordStreamedDelta(
 export function unstreamedRemainder<Block extends { type: string }>(
   blocks: Block[],
   streamedBlocks: StreamedBlock[],
-): Block[] {
-  const kept: Block[] = [];
+): { content: Block[]; continuedText: Set<Block> } {
+  const content: Block[] = [];
+  const continuedText = new Set<Block>();
   let streamPos = 0;
   for (const item of blocks) {
     if (item.type !== "text" && item.type !== "thinking") {
-      kept.push(item);
+      content.push(item);
       continue;
     }
     const block = item as Block & { text?: string; thinking?: string };
@@ -77,10 +76,12 @@ export function unstreamedRemainder<Block extends { type: string }>(
       streamPos++;
       const remainder = full.slice(streamed.text.length);
       if (remainder.length === 0) continue;
-      kept.push({ ...item, [item.type === "text" ? "text" : "thinking"]: remainder });
+      const tail = { ...item, [item.type === "text" ? "text" : "thinking"]: remainder };
+      content.push(tail);
+      if (item.type === "text") continuedText.add(tail);
       continue;
     }
-    kept.push(item);
+    content.push(item);
   }
-  return kept;
+  return { content, continuedText };
 }

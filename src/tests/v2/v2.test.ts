@@ -2715,6 +2715,7 @@ describe("ACP v2 core", () => {
         sessionUpdate: "agent_message_chunk",
         messageId: "msg_a",
         content: { type: "text", text: "Done" },
+        _meta: { claudeCode: { textBlockStart: true } },
       },
       { sessionUpdate: "replay_complete" },
       // A snapshot, not a completion: no stop reason.

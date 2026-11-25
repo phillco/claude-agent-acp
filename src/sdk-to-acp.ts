@@ -44,11 +44,18 @@ export function stampParentToolUseId(
   update: SessionNotification["update"],
   parentToolUseId: string,
 ) {
+  stampClaudeCodeMeta(update, { parentToolUseId });
+}
+
+function stampClaudeCodeMeta(
+  update: SessionNotification["update"],
+  fields: Record<string, unknown>,
+) {
   update._meta = {
     ...update._meta,
     claudeCode: {
       ...((update._meta?.claudeCode as Record<string, unknown> | undefined) ?? {}),
-      parentToolUseId,
+      ...fields,
     },
   };
 }
@@ -271,6 +278,10 @@ export function toAcpNotifications(
     // into a single message. Omit it (leave undefined) when unknown — never send
     // an explicit `null`.
     messageId?: string;
+    // For a single stream event, whether this is the first visible chunk.
+    textBlockStart?: boolean;
+    // Assembled text tails whose prefixes have already streamed.
+    continuedText?: ReadonlySet<object>;
     // The SDK user message's `tool_use_result`: the structured Output object of
     // the tool_result this message carries (shape is per-tool). Used to render
     // Agent/Task results from the structured subagent report instead of the raw
@@ -688,6 +699,11 @@ export function toAcpNotifications(
     if (update) {
       if (options?.parentToolUseId) stampParentToolUseId(update, options.parentToolUseId);
       applyMessageId(update, options?.messageId);
+      if (role === "assistant" && (chunk.type === "text" || chunk.type === "text_delta")) {
+        stampClaudeCodeMeta(update, {
+          textBlockStart: options?.textBlockStart ?? !options?.continuedText?.has(chunk),
+        });
+      }
       // A tool result is final, so it may replace a pinned approval patch,
       // for example with the error text of a rejected Edit.
       if (
@@ -729,6 +745,7 @@ export function streamEventToAcpNotifications(
     emittedToolCalls?: Set<string>;
     toolCallFields?: ToolCallFieldTracker;
     messageId?: string;
+    textBlockStart?: boolean;
     streamedToolInputs?: StreamedToolInputCache;
   },
 ): SessionNotification[] {
@@ -745,6 +762,7 @@ export function streamEventToAcpNotifications(
     emittedToolCalls: options?.emittedToolCalls,
     toolCallFields: options?.toolCallFields,
     messageId: options?.messageId,
+    textBlockStart: options?.textBlockStart,
   };
   switch (event.type) {
     case "content_block_start": {
