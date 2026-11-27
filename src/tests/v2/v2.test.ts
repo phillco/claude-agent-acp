@@ -22,6 +22,7 @@ import {
   type Settings,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import { isAirClient } from "../../air-extension.js";
 import { McpOverAcp } from "../../mcp-servers.js";
 import { acpProtocolRouter } from "../../serve.js";
 import { SettingsManager } from "../../settings.js";
@@ -2212,6 +2213,68 @@ describe("ACP v2 core", () => {
       await vi.waitFor(() =>
         expect(client.states()).toEqual(["running", "idle", "running", "idle"]),
       );
+    });
+  });
+
+  it("adds a stable ID to an autonomous turn and preserves a file-scoped Grep result", async () => {
+    const client = v2Client();
+    const capabilities = { _meta: { claudeCode: { autonomousTurns: true } } };
+    expect(isAirClient(capabilities)).toBe(false);
+    const match = "1:needle in the test file";
+    await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent, capabilities);
+      claude.send(
+        assistant("msg_grep", [
+          {
+            type: "tool_use",
+            id: "toolu_grep",
+            name: "Grep",
+            input: { pattern: "needle", path: "/work/file.txt", output_mode: "content" },
+          },
+        ]),
+      );
+      claude.send({
+        type: "user",
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: response.sessionId,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_grep", content: match }],
+        },
+      });
+      await vi.waitFor(() =>
+        expect(client.sessionUpdates).toContainEqual(
+          expect.objectContaining({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "toolu_grep",
+            status: "completed",
+            rawOutput: match,
+            content: [{ type: "content", content: { type: "text", text: match } }],
+          }),
+        ),
+      );
+      const started = await agent.request(v2.methods.agent.session.status, {
+        sessionId: response.sessionId,
+      });
+      expect(started.state).toMatchObject({
+        state: "running",
+        _meta: { claudeCode: { autonomousTurnId: expect.stringMatching(/^autonomous-turn-/) } },
+      });
+      claude.send(result({ num_turns: 1, origin: { kind: "peer" } }));
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      const states = client.sessionUpdates.filter(
+        ({ sessionUpdate }) => sessionUpdate === "state_update",
+      );
+      expect(states).toMatchObject([
+        { state: "running", _meta: started.state?._meta },
+        { state: "idle", _meta: started.state?._meta },
+      ]);
+      const ended = await agent.request(v2.methods.agent.session.status, {
+        sessionId: response.sessionId,
+      });
+      expect(ended.state).not.toHaveProperty("_meta");
     });
   });
 

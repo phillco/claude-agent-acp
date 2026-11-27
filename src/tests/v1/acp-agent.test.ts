@@ -1,3 +1,4 @@
+import { isAirClient } from "../../air-extension.js";
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from "vitest";
 import { spawn, spawnSync } from "child_process";
 import {
@@ -26804,7 +26805,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     });
   });
   describe("autonomous turn as an async task", () => {
-    const airAgent = async (capabilities: string[] = ["asyncTasks"]) => {
+    const agentWithMeta = async (_meta: Record<string, unknown>) => {
       const updates: AcpSessionNotification[] = [];
       const agent = new ClaudeAcpAgent(
         {
@@ -26814,18 +26815,98 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         } as unknown as AcpClient,
         { log: () => {}, error: () => {} },
       );
-      await agent.initialize({
+      const initialized = await agent.initialize({
         protocolVersion: 1,
-        clientCapabilities: {
-          _meta: { jetbrains: { air: { version: 1, capabilities } } },
-        },
+        clientCapabilities: { _meta },
       });
       const asyncTaskUpdates = () =>
         updates.flatMap(({ update }) =>
           update.sessionUpdate.startsWith("async_task_") ? [update as any] : [],
         );
-      return { agent, updates, asyncTaskUpdates };
+      return { agent, initialized, updates, asyncTaskUpdates };
     };
+
+    const airAgent = (capabilities: string[] = ["asyncTasks"]) =>
+      agentWithMeta({ jetbrains: { air: { version: 1, capabilities } } });
+
+    it("opts into autonomous turns and preserves a file-scoped Grep result without AIR", async () => {
+      const _meta = { claudeCode: { autonomousTurns: true } };
+      expect(isAirClient({ _meta })).toBe(false);
+      const { agent, initialized, updates, asyncTaskUpdates } = await agentWithMeta(_meta);
+      expect(initialized.agentCapabilities?._meta?.claudeCode).toMatchObject({
+        autonomousTurns: true,
+      });
+
+      const match = "1:needle in the test file";
+      let wake = () => {};
+      const woken = new Promise<void>((resolve) => (wake = resolve));
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          yield userEcho((await input[Symbol.asyncIterator]().next()).value);
+          yield running();
+          yield resultMessage();
+          yield idle();
+          await woken;
+          yield running();
+          const base = assistantText("");
+          yield {
+            ...base,
+            message: {
+              ...base.message,
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu_grep",
+                  name: "Grep",
+                  input: { pattern: "needle", path: "/work/file.txt", output_mode: "content" },
+                },
+              ],
+            },
+          };
+          yield {
+            type: "user",
+            parent_tool_use_id: null,
+            uuid: randomUUID(),
+            session_id: "test-session",
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "toolu_grep", content: match }],
+            },
+          };
+          yield resultMessage({ origin: { kind: "peer" } });
+          yield idle();
+        }
+        return messageGenerator();
+      });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+      expect(asyncTaskUpdates()).toEqual([]);
+      wake();
+      await agent.sessions["test-session"]?.consumer;
+
+      const [spawn] = asyncTaskUpdates();
+      expect(asyncTaskUpdates()).toMatchObject([
+        {
+          sessionUpdate: "async_task_spawned",
+          taskType: "turn",
+          asyncTaskId: expect.stringMatching(/^autonomous-turn-/),
+        },
+        {
+          sessionUpdate: "async_task_state_update",
+          asyncTaskId: spawn.asyncTaskId,
+          state: "completed",
+        },
+      ]);
+      expect(updates.map(({ update }) => update)).toContainEqual(
+        expect.objectContaining({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "toolu_grep",
+          status: "completed",
+          rawOutput: match,
+          content: [{ type: "content", content: { type: "text", text: match } }],
+        }),
+      );
+    });
 
     const shellNotification = () => ({
       ...taskNotification("bg-1"),

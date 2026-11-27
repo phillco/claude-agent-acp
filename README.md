@@ -74,6 +74,7 @@ with replay, which `replay_complete` ends, `session/close`, `session/prompt`, `s
 `session/resume` and `session/fork`), `session/set_title`, additional directories, config options (the mode is one), plans, notices,
 compaction, display terminals for commands, permission requests, elicitation, providers, auth, and
 [subagents](docs/subagent-sessions.md). Steering is v1 only for now.
+Clients on either version can opt into [autonomous turn IDs](docs/autonomous-turns.md).
 
 On v2, the `command` of a stdio MCP server must be an absolute path, such as `/usr/local/bin/npx`.
 `session/new`, `session/resume` and `session/fork` fail with `-32602` for a relative one, such as

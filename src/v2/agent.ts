@@ -31,6 +31,7 @@ import {
   type SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import packageJson from "../../package.json" with { type: "json" };
+import { clientSupportsAutonomousTurns } from "../autonomous-turns.js";
 import { messageIdForGrouping } from "../sdk-to-acp.js";
 import type { Logger } from "../logger.js";
 import { customAgents } from "../session-config-options.js";
@@ -208,6 +209,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   elicitation: ElicitationSupport = { form: false, url: false };
   /** The AIR extensions that the client takes (see `air.ts`). */
   air: AirSupport = NO_AIR;
+  autonomousTurns = false;
   /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
   promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
 
@@ -363,6 +365,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       url: request.capabilities?.elicitation?.url != null,
     };
     this.air = airSupport(request.capabilities);
+    this.autonomousTurns = clientSupportsAutonomousTurns(request.capabilities);
     this.promptSuggestions = {
       meta: this.air.client,
       update: clientTakesPromptSuggestions(request.capabilities?.session),
@@ -379,7 +382,13 @@ class V2Agent implements AgentHandle, SessionConnection {
         providers: {},
         auth,
         // A prompt that comes while Claude works waits in Claude Code's queue.
-        _meta: { claudeCode: { promptQueueing: true }, ..._meta },
+        _meta: {
+          claudeCode: {
+            promptQueueing: true,
+            ...(this.autonomousTurns ? { autonomousTurns: true } : {}),
+          },
+          ..._meta,
+        },
       },
       authMethods,
     };

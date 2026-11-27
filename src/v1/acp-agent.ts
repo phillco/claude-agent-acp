@@ -166,6 +166,7 @@ import {
   backgroundedBashToolCallIds,
   clientSupportsAsyncTasks,
 } from "../async-tasks.js";
+import { clientSupportsAutonomousTurns } from "../autonomous-turns.js";
 import { SessionBackgroundWork } from "./background-work.js";
 import {
   ASYNC_TASK_STOP_METHOD,
@@ -1865,6 +1866,9 @@ export class ClaudeAcpAgent {
       agentCapabilities: {
         _meta: {
           claudeCode: {
+            ...(clientSupportsAutonomousTurns(request.clientCapabilities)
+              ? { autonomousTurns: true }
+              : {}),
             promptQueueing: true,
             // `$/cancel_request` on a `session/prompt` that waits behind
             // another turn withdraws that prompt alone, and the running turn
@@ -3331,6 +3335,7 @@ export class ClaudeAcpAgent {
       async (notification) => this.client.sessionUpdate(asSdkSessionNotification(notification)),
       {
         notices: supportsNotices,
+        autonomousTurns: clientSupportsAutonomousTurns(this.clientCapabilities),
         // A task that a subagent tool call started belongs to the child
         // session of that tool call, like the tool call itself.
         routeOf: (toolCallId) =>
@@ -4699,7 +4704,7 @@ export class ClaudeAcpAgent {
               // open, it starts an autonomous turn: name the fire as its cause,
               // whether `session_state_changed` already opened the task or not.
               const cause = scheduledFireCause(frame);
-              if (cause && asyncTasks.enabled && noTurnOwnsCycle()) {
+              if (cause && asyncTasks.autonomousTurnsEnabled && noTurnOwnsCycle()) {
                 await asyncTasks.autonomousTurnStarted(cause);
               }
               // Remember dispatch on the live turn so a cancel() that orphans
@@ -4809,7 +4814,7 @@ export class ClaudeAcpAgent {
         // run, so a turn that their notification starts has no `running`
         // transition. Its first output with no prompt open starts its task.
         if (
-          asyncTasks.enabled &&
+          asyncTasks.autonomousTurnsEnabled &&
           !asyncTasks.autonomousTurnOpen &&
           (message.type === "assistant" || message.type === "stream_event") &&
           message.parent_tool_use_id === null &&
@@ -5003,7 +5008,7 @@ export class ClaudeAcpAgent {
                 // its own, for example for a task notification. The client
                 // sees it as an async task (see autonomousTurnStarted).
                 if (
-                  asyncTasks.enabled &&
+                  asyncTasks.autonomousTurnsEnabled &&
                   message.state === "running" &&
                   previousState !== "running" &&
                   !session.activeTurn &&

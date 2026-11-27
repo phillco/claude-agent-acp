@@ -60,6 +60,7 @@ import type { ElicitationSupport } from "../elicitation.js";
 import { Pushable } from "../utils.js";
 import { supportsTaskOutput } from "../background-output.js";
 import { v1PromptRequest } from "./prompt.js";
+import { newAutonomousTurnId } from "../autonomous-turns.js";
 import { V2Background, stateUpdate as currentStateUpdate } from "./background.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { isLocalCommandOutput } from "../message-filters.js";
@@ -98,6 +99,7 @@ export interface SessionConnection {
   readonly translator: V2UpdateTranslator;
   /** The AIR extensions that the client takes, read at `initialize` (see `air.ts`). */
   readonly air: AirSupport;
+  readonly autonomousTurns: boolean;
   /** Sends an update of the session. Updates go out in the order of the calls. */
   send(notification: v2.UpdateSessionNotification): void;
   requestPermission(
@@ -147,6 +149,8 @@ export class V2Session implements RequestTarget {
   private readonly pending = new Map<string, PendingPrompt>();
   /** Whether a turn of Claude Code is open: the session's foreground work. */
   private foreground = false;
+  /** Stable across the running, requires_action and terminal idle of an autonomous turn. */
+  private autonomousTurnId: string | undefined;
   /** The prompt whose `started` frame came last in the open turn. */
   private turnCommand: string | undefined;
   /**
@@ -395,7 +399,7 @@ export class V2Session implements RequestTarget {
   resumeSnapshot(): v2.UpdateSessionNotification[] {
     return [
       ...this.tasks.currentState(),
-      this.background.stamp({
+      this.stampNotification({
         sessionId: this.sessionId,
         update: currentStateUpdate(this.foregroundState()),
       }),
@@ -408,7 +412,9 @@ export class V2Session implements RequestTarget {
    * nothing.
    */
   statusState(): v2.StateUpdate {
-    return this.background.snapshot(this.sessionId, this.foregroundState());
+    const state = this.background.snapshot(this.sessionId, this.foregroundState());
+    const _meta = this.autonomousTurnMeta();
+    return _meta ? { ...state, _meta } : state;
   }
 
   /**
@@ -1403,6 +1409,7 @@ export class V2Session implements RequestTarget {
             }),
       });
     }
+    this.autonomousTurnId = undefined;
     this.closed = true;
     this.checkBoundary();
     this.connection.ended(this);
@@ -1434,6 +1441,9 @@ export class V2Session implements RequestTarget {
     }
     if (this.foreground) return;
     this.foreground = true;
+    if (command === undefined && this.connection.autonomousTurns) {
+      this.autonomousTurnId = newAutonomousTurnId();
+    }
     this.lastEnd = undefined;
     this.output.resetAgentText();
     this.reports.turnStarted();
@@ -1467,6 +1477,7 @@ export class V2Session implements RequestTarget {
     this.fileChanges?.turnClosed(cancelled);
     this.foreground = false;
     this.reportState();
+    this.autonomousTurnId = undefined;
     this.cancelledWork = false;
     this.output.cancelled = false;
     this.lastEnd = undefined;
@@ -1540,7 +1551,25 @@ export class V2Session implements RequestTarget {
   /** Sends an update of the session or of a child, with its `background` list. */
   private sendNotification(notification: v2.UpdateSessionNotification): void {
     if (this.closed) return;
-    this.connection.send(this.background.stamp(notification));
+    this.connection.send(this.stampNotification(notification));
+  }
+
+  private autonomousTurnMeta() {
+    return this.autonomousTurnId
+      ? { claudeCode: { autonomousTurnId: this.autonomousTurnId } }
+      : undefined;
+  }
+
+  private stampNotification(
+    notification: v2.UpdateSessionNotification,
+  ): v2.UpdateSessionNotification {
+    const { sessionId, update } = notification;
+    const _meta = this.autonomousTurnMeta();
+    if (_meta && sessionId === this.sessionId && update.sessionUpdate === "state_update") {
+      const meta = update._meta as Record<string, unknown> | undefined;
+      notification = { ...notification, update: { ...update, _meta: { ...meta, ..._meta } } };
+    }
+    return this.background.stamp(notification);
   }
 
   /** Fails the prompt `uuid` if it is not answered yet. Returns whether it was pending. */

@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
 import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import type { AcpSessionNotification, AsyncTaskState } from "./acp-subagents.js";
 import { AIR_ASYNC_TASKS_CAPABILITY, clientSupportsAirCapability } from "./air-extension.js";
+import { newAutonomousTurnId } from "./autonomous-turns.js";
 import { noticeOrTranscriptUpdate } from "./session-notices.js";
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
@@ -137,7 +137,7 @@ export function clientSupportsAsyncTasks(capabilities?: ClientCapabilities | nul
   return clientSupportsAirCapability(capabilities, AIR_ASYNC_TASKS_CAPABILITY);
 }
 
-/** Publishes Claude's non-agent background work as a separate AIR task lifecycle. */
+/** Publishes async task lifecycles for background work and autonomous turns. */
 export class AsyncTaskRuntime {
   /**
    * One registry owns both active tasks and terminal tombstones. Keeping an
@@ -170,6 +170,7 @@ export class AsyncTaskRuntime {
      *  it as `local_bash`, so the adapter names it a monitor. */
     private readonly options: {
       notices?: boolean;
+      autonomousTurns?: boolean;
       routeOf?: (toolCallId: string) => Route | undefined;
       toolNameOf?: (toolCallId: string) => string | undefined;
     } = {},
@@ -489,12 +490,12 @@ export class AsyncTaskRuntime {
    * already open; without it, an open task is left as it is.
    */
   async autonomousTurnStarted(cause?: string): Promise<void> {
-    if (!this.enabled) return;
+    if (!this.autonomousTurnsEnabled) return;
     if (this.autonomousTurn) {
       if (cause) await this.publishProgress(this.autonomousTurn, { description: cause });
       return;
     }
-    const task = this.task(`autonomous-turn-${randomUUID()}`);
+    const task = this.task(newAutonomousTurnId());
     task.autonomousTurn = true;
     task.startedObserved = true;
     task.name = "Claude is working";
@@ -505,6 +506,10 @@ export class AsyncTaskRuntime {
     this.lastNotificationSummary = undefined;
     this.autonomousTurn = task;
     await this.announce(task, { withoutToolCall: true });
+  }
+
+  get autonomousTurnsEnabled(): boolean {
+    return this.enabled || this.options.autonomousTurns === true;
   }
 
   /** Whether the task of an autonomous turn is open. */
