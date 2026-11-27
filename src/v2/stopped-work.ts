@@ -145,6 +145,11 @@ export class StoppedWork {
     return this.dropping;
   }
 
+  /** An abandoned prompt may still be taken before its echo identifies it. */
+  get mayDropWork(): boolean {
+    return this.abandoned.size > 0 || this.dropping;
+  }
+
   /**
    * Whether `canUseTool` denies the tool use `toolUseId` of the agent
    * `agentId` (undefined for the main conversation): dropped work asks to
@@ -162,7 +167,7 @@ export class StoppedWork {
     if (agentId !== undefined) return false;
     const read = this.toolUses.get(toolUseId);
     if (read !== undefined) return read;
-    if ((this.abandoned.size === 0 && !this.dropping) || signal.aborted) return false;
+    if (!this.mayDropWork || signal.aborted) return false;
     await new Promise<void>((resolve) => {
       const waiters = this.toolUseWaiters.get(toolUseId) ?? new Set<() => void>();
       this.toolUseWaiters.set(toolUseId, waiters);

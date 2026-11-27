@@ -50,6 +50,7 @@ import type {
   Query,
   SDKMessage,
   SDKResultMessage,
+  SDKSessionStateChangedMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AUTONOMOUS_RESULT_ORIGINS } from "../result-end.js";
@@ -183,6 +184,7 @@ export class V2Session implements RequestTarget {
    * come after the next cycle's first output, and does not end that cycle.
    */
   private idleOwed = false;
+  private sdkState: SDKSessionStateChangedMessage["state"] | undefined;
   /** Whether Claude Code sends `command_lifecycle` frames (`msg_lifecycle_v1`). */
   private lifecycleFrames = false;
   /** What the open turn's assistant messages reported about its end (see {@link TurnReport}). */
@@ -353,7 +355,7 @@ export class V2Session implements RequestTarget {
       idle: () => this.turnBoundary(false),
       begin: (uuid) => {
         this.inserted(uuid);
-        this.openTurn(undefined);
+        this.openTurn(undefined, true);
       },
       end: (text, messageId) => {
         this.output.agentMessage(text, messageId);
@@ -1121,10 +1123,7 @@ export class V2Session implements RequestTarget {
             this.tasks.permissionDenied(message);
             return;
           case "session_state_changed":
-            if (message.state === "idle") {
-              this.claudeCodeIdle();
-              this.reports.idle();
-            }
+            this.claudeCodeStateChanged(message.state);
             return;
           default:
             this.report(message);
@@ -1211,8 +1210,9 @@ export class V2Session implements RequestTarget {
     // has ended, also when the cancel came while it ran nothing.
     this.tasks.foregroundCancelEnded();
     if (this.clearContext.promptStarted(uuid)) this.fileChanges?.contextCleared(uuid);
+    const fromAcpPrompt = this.pending.has(uuid);
     this.inserted(uuid);
-    this.openTurn(uuid);
+    this.openTurn(uuid, fromAcpPrompt);
   }
 
   /**
@@ -1241,11 +1241,19 @@ export class V2Session implements RequestTarget {
    * that prompt's, and its echo opens the turn.
    */
   private outputStarts(): void {
-    if (this.foreground) return;
-    if (!this.lifecycleFrames && [...this.pending.values()].some((prompt) => prompt.pushed)) {
+    if (this.foreground) {
+      // The SDK's running state may have opened the turn before its first output.
+      if (this.autonomousTurnId) this.cycleOpen = true;
+      return;
+    }
+    if (!this.lifecycleFrames && this.hasPushedPrompt()) {
       return;
     }
     this.openTurn(undefined);
+  }
+
+  private hasPushedPrompt(): boolean {
+    return [...this.pending.values()].some((prompt) => prompt.pushed);
   }
 
   private result(message: SDKResultMessage): void | Promise<void> {
@@ -1351,6 +1359,26 @@ export class V2Session implements RequestTarget {
     this.reports.apiError(text);
   }
 
+  private claudeCodeStateChanged(state: SDKSessionStateChangedMessage["state"]): void {
+    const previous = this.sdkState;
+    this.sdkState = state;
+    if (state === "idle") {
+      this.claudeCodeIdle();
+      this.reports.idle();
+    } else if (
+      this.connection.autonomousTurns &&
+      state === "running" &&
+      previous !== "running" &&
+      !this.foreground &&
+      !this.hasPushedPrompt() &&
+      !this.stopped.mayDropWork
+    ) {
+      // A pushed prompt's running can precede the echo that identifies it.
+      // Keep the cycle unopened until a command UUID or output reaches us.
+      this.openForeground(false);
+    }
+  }
+
   /**
    * Claude Code's `idle`. The one that follows a result is that result's, and
    * can come after the next cycle's first output. Any other ends the open
@@ -1426,9 +1454,9 @@ export class V2Session implements RequestTarget {
 
   /**
    * Opens a turn, if none is open, and starts a cycle in it, if none runs
-   * there. `command` is the prompt that started it, if one did.
+   * there. `command` matches the SDK lifecycle, including for non-ACP inputs.
    */
-  private openTurn(command: string | undefined): void {
+  private openTurn(command: string | undefined, fromAcpPrompt = false): void {
     if (command !== undefined) {
       this.turnCommand = command;
       const local = this.localCommands.get(command);
@@ -1439,9 +1467,13 @@ export class V2Session implements RequestTarget {
       this.cycleOpen = true;
       this.cycleCommand = command;
     }
+    this.openForeground(fromAcpPrompt);
+  }
+
+  private openForeground(fromAcpPrompt: boolean): void {
     if (this.foreground) return;
     this.foreground = true;
-    if (command === undefined && this.connection.autonomousTurns) {
+    if (!fromAcpPrompt && this.connection.autonomousTurns) {
       this.autonomousTurnId = newAutonomousTurnId();
     }
     this.lastEnd = undefined;

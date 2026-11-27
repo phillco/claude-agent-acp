@@ -2223,6 +2223,16 @@ describe("ACP v2 core", () => {
     const match = "1:needle in the test file";
     await client.connect(async (agent) => {
       const { response, claude } = await openSession(agent, capabilities);
+      const origin = { kind: "peer", from: "uds:/tmp/peer.sock" };
+      claude.send({
+        type: "user",
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: response.sessionId,
+        isReplay: true,
+        origin,
+        message: { role: "user", content: "Grep the fixture." },
+      });
       claude.send(
         assistant("msg_grep", [
           {
@@ -2261,7 +2271,7 @@ describe("ACP v2 core", () => {
         state: "running",
         _meta: { claudeCode: { autonomousTurnId: expect.stringMatching(/^autonomous-turn-/) } },
       });
-      claude.send(result({ num_turns: 1, origin: { kind: "peer" } }));
+      claude.send(result({ num_turns: 1, origin }));
       claude.send(sessionState("idle"));
       await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
       const states = client.sessionUpdates.filter(
@@ -2277,6 +2287,80 @@ describe("ACP v2 core", () => {
       expect(ended.state).not.toHaveProperty("_meta");
     });
   });
+
+  it.each([true, false])(
+    "keeps a scheduler wakeup's SDK lifecycle with early running = %s",
+    async (earlyRunning) => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent, {
+          _meta: { claudeCode: { autonomousTurns: true } },
+        });
+        const fire = {
+          type: "command_lifecycle",
+          command_uuid: randomUUID(),
+          wakeup_source: "loop_wakeup",
+          session_id: response.sessionId,
+        };
+        claude.send(
+          earlyRunning
+            ? sessionState("running")
+            : { ...fire, state: "started", uuid: randomUUID() },
+        );
+        await vi.waitFor(() => expect(client.states()).toEqual(["running"]));
+        const { state } = await agent.request(v2.methods.agent.session.status, {
+          sessionId: response.sessionId,
+        });
+        expect(state).toMatchObject({
+          state: "running",
+          _meta: { claudeCode: { autonomousTurnId: expect.stringMatching(/^autonomous-turn-/) } },
+        });
+        if (earlyRunning) claude.send({ ...fire, state: "started", uuid: randomUUID() });
+        claude.send({ ...fire, state: "completed", uuid: randomUUID() });
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+        expect(client.sessionUpdates.at(-1)).toMatchObject({
+          state: "idle",
+          _meta: state?._meta,
+        });
+      });
+    },
+  );
+
+  it.each(["model prompt", "/remote-control"])(
+    "omits the autonomous ID on an ACP %s",
+    async (kind) => {
+      const remote = kind === "/remote-control";
+      if (remote) {
+        sdk.enableRemoteControl = vi.fn(async () => ({
+          session_url: "https://claude.ai/code/test",
+        }));
+      }
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent, {
+          _meta: { claudeCode: { autonomousTurns: true } },
+        });
+        const prompt = agent.request(v2.methods.agent.session.prompt, {
+          sessionId: response.sessionId,
+          prompt: remote ? [{ type: "text", text: "/remote-control" }] : PROMPT,
+        });
+        if (!remote) {
+          const sent = await claude.prompt(0);
+          // The SDK sends this state before giving the prompt's UUID.
+          claude.send(sessionState("running"));
+          claude.send(lifecycle(sent, "started"));
+          claude.send(result());
+        }
+        await prompt;
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+        for (const update of client.sessionUpdates.filter(
+          ({ sessionUpdate }) => sessionUpdate === "state_update",
+        )) {
+          expect(update).not.toHaveProperty("_meta.claudeCode.autonomousTurnId");
+        }
+      });
+    },
+  );
 
   it("removes the origin of a usage update when the next result has none", async () => {
     const client = v2Client();
