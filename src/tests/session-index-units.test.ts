@@ -889,23 +889,27 @@ describe("directory listings and stats", () => {
     await fs.rm(parent, { recursive: true, force: true });
   });
 
-  it("stats many files in order, bounded, and reports missing ones", async () => {
+  it("drains overlapping stat requests in order and reports missing paths", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stats-"));
-    const files = await Promise.all(
-      Array.from({ length: 1500 }, async (_, i) => {
-        const file = path.join(dir, `${i}.txt`);
-        await fs.writeFile(file, "x".repeat(i % 7));
-        return file;
-      }),
-    );
-    const [all, again] = await Promise.all([
-      statFiles([...files, path.join(dir, "missing")]),
-      statFiles(files.slice(0, 10)),
-    ]);
-    expect(all.slice(0, 1500).map((stats) => stats?.size)).toEqual(files.map((_, i) => i % 7));
-    expect(all[1500]).toBeUndefined();
-    expect(again.map((stats) => stats?.size)).toEqual(files.slice(0, 10).map((_, i) => i % 7));
-    await fs.rm(dir, { recursive: true, force: true });
+    try {
+      const files = await Promise.all(
+        Array.from({ length: 7 }, async (_, size) => {
+          const file = path.join(dir, `${size}.txt`);
+          await fs.writeFile(file, "x".repeat(size));
+          return file;
+        }),
+      );
+      // Leave more than 1,024 requests queued behind the 512 in flight.
+      const sizes = Array.from({ length: 1_600 }, (_, i) => i % files.length);
+      const [all, again] = await Promise.all([
+        statFiles([...sizes.map((size) => files[size]!), path.join(dir, "missing")]),
+        statFiles(files.slice().reverse()),
+      ]);
+      expect(all.map((stats) => stats?.size)).toEqual([...sizes, undefined]);
+      expect(again.map((stats) => stats?.size)).toEqual([6, 5, 4, 3, 2, 1, 0]);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

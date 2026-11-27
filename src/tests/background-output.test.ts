@@ -5,6 +5,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BACKGROUND_OUTPUT_MAX_BACKLOG_BYTES,
+  BACKGROUND_OUTPUT_POLL_MS,
   BACKGROUND_OUTPUT_READ_BYTES,
   type BackgroundOutput,
   BackgroundOutputTail,
@@ -20,24 +21,31 @@ describe("BackgroundOutputTail", () => {
   let tail: BackgroundOutputTail | undefined;
   const follow = () =>
     (tail = new BackgroundOutputTail(file, async (output) => void published.push(output)));
+  const readNext = async () => {
+    vi.advanceTimersByTime(BACKGROUND_OUTPUT_POLL_MS);
+    await tail!["reading"];
+  };
 
   beforeEach(async () => {
     dir = await mkdtemp(path.join(tmpdir(), "background-output-"));
     file = path.join(dir, "bg1.output");
     published = [];
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   });
 
   afterEach(async () => {
     tail?.stop();
+    vi.useRealTimers();
     await rm(dir, { recursive: true, force: true });
   });
 
   it("replaces the terminal's output with the file's first text, then appends what the file adds", async () => {
     await writeFile(file, "building\n");
     follow();
-    await vi.waitFor(() => expect(published).toHaveLength(1), { timeout: 2000 });
+    await readNext();
+    expect(published).toEqual([{ text: "building\n", replaces: true }]);
     await appendFile(file, "done\n");
-    await vi.waitFor(() => expect(published).toHaveLength(2), { timeout: 2000 });
+    await readNext();
 
     expect(published).toEqual([
       { text: "building\n", replaces: true },
@@ -47,19 +55,19 @@ describe("BackgroundOutputTail", () => {
 
   it("waits for a file that does not exist yet", async () => {
     follow();
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await readNext();
     expect(published).toEqual([]);
 
     await writeFile(file, "started\n");
-    await vi.waitFor(() => expect(published).toHaveLength(1), { timeout: 2000 });
-    expect(published[0]).toEqual({ text: "started\n", replaces: true });
+    await readNext();
+    expect(published).toEqual([{ text: "started\n", replaces: true }]);
   });
 
   it("holds a character that a read splits until its last byte is written", async () => {
     const check = Buffer.from("✓", "utf8");
     await writeFile(file, check.subarray(0, 1));
     follow();
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await readNext();
     expect(published).toEqual([]);
 
     await appendFile(file, check.subarray(1));
@@ -73,7 +81,7 @@ describe("BackgroundOutputTail", () => {
     await appendFile(file, "b");
     await tail!.finish();
     await appendFile(file, "c");
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await readNext();
 
     expect(published.map((output) => output.text).join("")).toBe("ab");
   });
@@ -97,7 +105,7 @@ describe("BackgroundOutputTail", () => {
   it("starts over with a snapshot when the file shrinks", async () => {
     await writeFile(file, "old output\n");
     follow();
-    await vi.waitFor(() => expect(published).toHaveLength(1), { timeout: 2000 });
+    await readNext();
     await writeFile(file, "new\n");
     await tail!.finish();
 
@@ -126,7 +134,7 @@ describe("BackgroundOutputTail", () => {
     follow();
     tail!.stop();
     await writeFile(file, "late\n");
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await readNext();
 
     expect(published).toEqual([]);
   });
@@ -153,18 +161,22 @@ describe("TaskOutputPoll", () => {
     total_bytes: Buffer.byteLength(output),
     truncated: false,
   });
+  const advancePolls = (count: number) =>
+    vi.advanceTimersByTimeAsync(count * BACKGROUND_OUTPUT_POLL_MS);
 
   beforeEach(() => {
     published = [];
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   });
 
   afterEach(() => {
     poll?.stop();
+    vi.useRealTimers();
   });
 
   it("appends what the output adds, and reports on finish that it sent text", async () => {
     follow([whole(""), whole("line1\n"), whole("line1\nline2 ✓\n")]);
-    await vi.waitFor(() => expect(published).toHaveLength(2), { timeout: 3000 });
+    await advancePolls(3);
 
     expect(await poll!.finish()).toBe(true);
     expect(published).toEqual([
@@ -186,8 +198,8 @@ describe("TaskOutputPoll", () => {
     ],
   ])("sends %s as a snapshot", async (_case, reads) => {
     follow(reads);
-    await vi.waitFor(() => expect(published).toHaveLength(2), { timeout: 3000 });
-
+    await advancePolls(2);
+    expect(published).toHaveLength(2);
     expect(published[1]).toEqual({ text: reads[1]!.output, replaces: true });
   });
 
@@ -195,8 +207,7 @@ describe("TaskOutputPoll", () => {
   // CLI 2.1.325 then answers `total_bytes: 0` until the tool result comes.
   it("stops at a read that holds less than was sent, without clearing the terminal", async () => {
     const reads = follow([whole("line1\n"), whole("")]);
-    await vi.waitFor(() => expect(reads()).toBe(2), { timeout: 3000 });
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await advancePolls(3);
 
     expect(reads()).toBe(2);
     expect(published).toEqual([{ text: "line1\n", replaces: false }]);
@@ -205,7 +216,8 @@ describe("TaskOutputPoll", () => {
 
   it("does not wait at finish for a read that Claude Code never answers", async () => {
     const reads = follow([whole("line1\n"), "unanswered"]);
-    await vi.waitFor(() => expect(reads()).toBe(2), { timeout: 3000 });
+    await advancePolls(2);
+    expect(reads()).toBe(2);
 
     expect(await poll!.finish()).toBe(true);
     expect(published).toEqual([{ text: "line1\n", replaces: false }]);
@@ -217,22 +229,23 @@ describe("TaskOutputPoll", () => {
       { output: tail, total_bytes: 9000, truncated: true },
       { output: tail.slice(3) + "end", total_bytes: 9003, truncated: true },
     ]);
-    await vi.waitFor(() => expect(published).toHaveLength(2), { timeout: 3000 });
-
+    await advancePolls(2);
+    expect(published).toHaveLength(2);
     expect(published[1]).toEqual({ text: "end", replaces: false });
   });
 
   it("holds a read that ends in a cut character until the character is whole", async () => {
-    const reads = follow([whole("a\uFFFD"), whole("a✓")]);
-    await vi.waitFor(() => expect(reads()).toBeGreaterThan(2), { timeout: 3000 });
-
+    follow([whole("a\uFFFD"), whole("a✓")]);
+    await advancePolls(1);
+    expect(published).toEqual([]);
+    await advancePolls(2);
     expect(published).toEqual([{ text: "a✓", replaces: false }]);
   });
 
   it("reports that it sent nothing when no read added text, and reads nothing after finish", async () => {
     const reads = follow([whole("")]);
     expect(await poll!.finish()).toBe(false);
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await advancePolls(1);
     expect(reads()).toBe(0);
   });
 });

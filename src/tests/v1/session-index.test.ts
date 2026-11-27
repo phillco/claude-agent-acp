@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as fsSync from "node:fs";
 import * as os from "node:os";
@@ -51,6 +52,11 @@ import {
 } from "./session-doubles.js";
 import { Pushable } from "../../utils.js";
 
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof fsSync>();
+  return { ...actual, watch: vi.fn(actual.watch) };
+});
+
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof fs>();
   return { ...actual, readdir: vi.fn(actual.readdir) };
@@ -88,6 +94,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
+  vi.mocked(fsSync.watch).mockReset();
   vi.unstubAllEnvs();
   if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
@@ -1659,6 +1667,7 @@ const airRow = (info: { _meta?: Record<string, unknown> | null }) =>
   (info._meta as any)?.jetbrains?.air as Record<string, unknown>;
 
 describe("_session/list/subscribe", () => {
+  const TEST_RESCAN_MS = 300;
   const changesOf = (notifications: { method: string; params: Record<string, unknown> }[]) =>
     notifications
       .filter((n) => n.method === "_session/list/changes")
@@ -1666,6 +1675,11 @@ describe("_session/list/subscribe", () => {
 
   async function subscribedAgent(cwd = workspace) {
     const created = await indexAgent();
+    // These protocol tests exercise real watch delivery. Separate tests check
+    // notification throttling with an explicit interval.
+    created.agent["sessionIndex"]["service"]!["deps"].listSubscriptionTiming = {
+      minSessionIntervalMs: 0,
+    };
     const { subscriptionId } = await created.agent.subscribeSessionList({ cwd });
     await settle();
     const changes = () => changesOf(created.notifications);
@@ -1676,6 +1690,20 @@ describe("_session/list/subscribe", () => {
 
   const handlesOf = (agent: ClaudeAcpAgent) =>
     (agent as any).sessionIndex.service.subscriptions as ListSubscriptions | undefined;
+
+  function controlRescans() {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    // These tests cover recovery when no native watch event has arrived.
+    vi.mocked(fsSync.watch).mockImplementation(
+      () => Object.assign(new EventEmitter() as fsSync.FSWatcher, { close: vi.fn() }),
+    );
+  }
+
+  async function tickRescan(subscriptions: ListSubscriptions): Promise<void> {
+    vi.advanceTimersByTime(TEST_RESCAN_MS);
+    await subscriptions["registryWorking"];
+    await Promise.all([...subscriptions["watches"].values()].map((watch) => watch.working));
+  }
 
   it("takes an absolute cwd and ignores other parameters", () => {
     for (const params of [{}, { cwd: 1 }, { cwd: "relative/dir" }, { cwd: "" }, null]) {
@@ -1905,8 +1933,6 @@ describe("_session/list/subscribe", () => {
   it("sends the SDK state of a session this connection runs at once, and its close", async () => {
     const session = await writeTranscript({});
     const { rowsOf, agent } = await subscribedAgent();
-    // Past the interval of a row sent for the creation of the transcript.
-    await new Promise((resolve) => setTimeout(resolve, 1100));
     const loaded = mockSessionState({}, agent, session.id) as any;
     loaded.lastSessionState = "running";
     agent.sessions[session.id] = loaded;
@@ -1916,11 +1942,10 @@ describe("_session/list/subscribe", () => {
     expect(await waitFor(running)).toBe(true);
     expect(Date.now() - started).toBeLessThan(150);
     // The query closes: the row shows the transcript's state again.
-    await new Promise((resolve) => setTimeout(resolve, 1100));
     loaded.input = { end: () => {} };
     loaded.query = { close: () => {} };
     (agent as any).closeQueryStream(loaded);
-    const idle = () => rowsOf(session.id).some((row) => airRow(row).state === "idle");
+    const idle = () => airRow(rowsOf(session.id).at(-1)!).state === "idle";
     expect(await waitFor(idle)).toBe(true);
     delete agent.sessions[session.id];
     await agent.dispose();
@@ -2292,49 +2317,53 @@ describe("_session/list/subscribe", () => {
   });
 
   it("reads no transcript to subscribe, nor on a rescan of unchanged ones", async () => {
-    const sessions: { id: string; file: string }[] = [];
-    for (let i = 0; i < 12; i++) sessions.push(await writeTranscript({}));
-    // Past the events of these writes, which a new watch may still get.
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    const { subscriptions, sent, rowsRead, service } = slowFirstRows(0, { rescanMs: 300 });
+    controlRescans();
+    const changed = await writeTranscript({});
+    await writeTranscript({});
+    await writeTranscript({});
+    const { subscriptions, sent, rowsRead, service } = slowFirstRows(0, {
+      rescanMs: TEST_RESCAN_MS,
+    });
     await subscriptions.subscribe(workspace);
-    // Past the rescan after the watchers opened, and a few periodic ones.
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await tickRescan(subscriptions);
     expect(rowsRead).toEqual([]);
     expect(sent).toEqual([]);
     expect(service.index.transcriptsRead).toBe(0);
     const files = await service.index.enumerateFiles([workspace]);
-    expect(files).toHaveLength(12);
+    expect(files).toHaveLength(3);
     expect(files.filter((file) => service.index.isRead(file))).toEqual([]);
 
-    await fs.appendFile(sessions[4]!.file, promptRecord(sessions[4]!.id, "Next") + "\n");
-    expect(await waitFor(() => sent.length > 0)).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    // Only the changed session was read, by its event and by none of the rescans.
-    expect(new Set(rowsRead.flat())).toEqual(new Set([sessions[4]!.id]));
+    await fs.appendFile(changed.file, promptRecord(changed.id, "Next") + "\n");
+    await tickRescan(subscriptions);
+    expect(sent[0]?.changes.sessions.map((row) => row.sessionId)).toEqual([changed.id]);
+    await tickRescan(subscriptions);
+    expect(rowsRead).toEqual([[changed.id]]);
     expect(
       (await service.index.enumerateFiles([workspace]))
         .filter((file) => service.index.isRead(file))
         .map((file) => file.sessionId),
-    ).toEqual([sessions[4]!.id]);
+    ).toEqual([changed.id]);
     subscriptions.dispose();
   });
 
   it("sends the first change of a session in full, then not updatedAt alone", async () => {
+    controlRescans();
     const session = await writeTranscript({ prompt: "Before", lastMessageAt: Date.now() - 60_000 });
-    const { subscriptions, sent } = slowFirstRows(0, { minSessionIntervalMs: 300 });
+    const { subscriptions, sent, rowsRead } = slowFirstRows(0, {
+      minSessionIntervalMs: 0,
+      rescanMs: TEST_RESCAN_MS,
+    });
     await subscriptions.subscribe(workspace);
-    await settle();
     // A message that changes nothing but updatedAt: the first change is sent.
     await fs.appendFile(session.file, assistantRecord(session.id, null) + "\n");
-    expect(await waitFor(() => sent.length === 1)).toBe(true);
+    await tickRescan(subscriptions);
     expect(sent[0]!.changes.sessions.map((s) => [s.sessionId, s.title])).toEqual([
       [session.id, "Before"],
     ]);
-    // Another one is no change.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // Read the next change, but the row has nothing new to send.
     await fs.appendFile(session.file, assistantRecord(session.id, null) + "\n");
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await tickRescan(subscriptions);
+    expect(rowsRead).toEqual([[session.id], [session.id]]);
     expect(sent).toHaveLength(1);
     subscriptions.dispose();
   });
@@ -2347,6 +2376,7 @@ describe("_session/list/subscribe", () => {
   ])(
     "sends the state of a listed live session that ages without an event (%o)",
     async ({ continued, beforeRescan, evicted }) => {
+      controlRescans();
       const id = randomUUID();
       // An unfinished turn of an SDK session in another process; continued
       // in a session that has no transcript, so the list still shows it.
@@ -2359,10 +2389,9 @@ describe("_session/list/subscribe", () => {
         ],
       });
       await registerHolder(process.pid, session.id, { entrypoint: "sdk-ts" });
-      await new Promise((resolve) => setTimeout(resolve, 1000));
       let offset = 0;
       const { subscriptions, sent, list, rowsRead, service } = slowFirstRows(0, {
-        rescanMs: 300,
+        rescanMs: TEST_RESCAN_MS,
         now: () => Date.now() + offset,
       });
       const listed = (await list()).rows;
@@ -2371,12 +2400,13 @@ describe("_session/list/subscribe", () => {
       // The index drops its metadata before the first rescan.
       if (evicted) service.index.invalidate([session.file]);
       if (!beforeRescan) {
-        await new Promise((resolve) => setTimeout(resolve, 800));
+        await tickRescan(subscriptions);
         expect(sent).toEqual([]);
       }
       // Past the time an unfinished turn counts as running.
       offset = 11 * 60 * 1000;
-      expect(await waitFor(() => sent.length > 0)).toBe(true);
+      await tickRescan(subscriptions);
+      expect(sent).toHaveLength(1);
       const row = sent[0]!.changes.sessions[0]!;
       expect(row.sessionId).toBe(session.id);
       expect(airRow(row).state).toBeUndefined();
@@ -2442,6 +2472,7 @@ describe("_session/list/subscribe", () => {
   }, 15_000);
 
   it("checks a live continued session hidden by its successor once, not on every rescan", async () => {
+    controlRescans();
     const successorId = randomUUID();
     const predecessor = await writeTranscript({
       mtimeMs: Date.now(),
@@ -2452,11 +2483,14 @@ describe("_session/list/subscribe", () => {
       trailer: [{ type: "user", parentUuid: null, sessionId: successorId, cwd: workspace }],
     });
     await registerHolder(process.pid, predecessor.id, { entrypoint: "sdk-ts" });
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    const { subscriptions, sent, list, rowsRead } = slowFirstRows(0, { rescanMs: 300 });
+    const { subscriptions, sent, list, rowsRead } = slowFirstRows(0, {
+      rescanMs: TEST_RESCAN_MS,
+    });
     expect((await list()).rows.map((row) => row.sessionId)).toEqual([successorId]);
     await subscriptions.subscribe(workspace);
-    await new Promise((resolve) => setTimeout(resolve, 1800));
+    for (let i = 0; i < 3; i++) {
+      await tickRescan(subscriptions);
+    }
     expect(rowsRead.flat().filter((id) => id === predecessor.id)).toHaveLength(1);
     expect(sent).toEqual([]);
     subscriptions.dispose();
@@ -2528,15 +2562,14 @@ describe("_session/list/subscribe", () => {
   });
 
   it("does not read an archived session on a rescan", async () => {
+    controlRescans();
     const session = await writeTranscript({});
     const { agent } = await indexAgent();
     await agent.archiveSession({ sessionId: session.id });
-    // Past the events of the archive, which a new watch may still get.
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    const { subscriptions, rowsRead } = slowFirstRows(0, { rescanMs: 300 });
+    const { subscriptions, rowsRead } = slowFirstRows(0, { rescanMs: TEST_RESCAN_MS });
     await subscriptions.subscribe(workspace);
-    await new Promise((resolve) => setTimeout(resolve, 1800));
-    // Several rescans since, and nothing changed.
+    await tickRescan(subscriptions);
+    await tickRescan(subscriptions);
     expect(rowsRead).toEqual([]);
     subscriptions.dispose();
   });
