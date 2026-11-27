@@ -23,6 +23,14 @@ const mockQuery = vi.hoisted(() => vi.fn());
  *  spread, which drops the EventEmitter methods, so hold the original. */
 const realProcess = process;
 
+const REMOTE_VARS = [
+  "NO_BROWSER",
+  "SSH_CONNECTION",
+  "SSH_CLIENT",
+  "SSH_TTY",
+  "CLAUDE_CODE_REMOTE",
+] as const;
+
 /** Yield one macrotask on real timers so Node can report an unhandled
  *  rejection. The suite runs on fake timers, so switch back afterwards. */
 async function flushMacrotask(): Promise<void> {
@@ -59,6 +67,9 @@ describe("authorization", () => {
     configDir = await mkdtemp(path.join(os.tmpdir(), "authorization-test-"));
     process.env.CLAUDE_CONFIG_DIR = configDir;
     vi.useFakeTimers();
+    for (const name of REMOTE_VARS) {
+      vi.stubEnv(name, undefined);
+    }
     // Skip native-binary resolution; the exec itself is stubbed.
     process.env.CLAUDE_CODE_EXECUTABLE = "claude";
     execFileSpy.mockImplementation(
@@ -90,6 +101,7 @@ describe("authorization", () => {
     //await all pending events like
     vi.runAllTimers();
     vi.useRealTimers();
+    vi.unstubAllEnvs();
 
     delete process.env.CLAUDE_CODE_EXECUTABLE;
     vi.unstubAllGlobals();
@@ -1716,13 +1728,6 @@ describe("authorization", () => {
   });
 
   describe("remote environment", () => {
-    const REMOTE_VARS = [
-      "NO_BROWSER",
-      "SSH_CONNECTION",
-      "SSH_CLIENT",
-      "SSH_TTY",
-      "CLAUDE_CODE_REMOTE",
-    ] as const;
     const capabilityStyles = [
       ["auth.terminal", { auth: { terminal: true } }],
       ["_meta terminal-auth", { _meta: { "terminal-auth": true } }],
@@ -1741,13 +1746,10 @@ describe("authorization", () => {
       "$variable ($style, hide-claude-auth=$hide) offers console-login",
       async ({ variable, clientCapabilities, hide }) => {
         const [agent] = await createAgentMock();
-        const env: Record<string, string | undefined> = { ...process.env };
-        for (const name of REMOTE_VARS) delete env[name];
-        env[variable] = "1";
+        vi.stubEnv(variable, "1");
         vi.stubGlobal("process", {
           ...process,
           argv: hide ? ["--hide-claude-auth"] : [],
-          env,
         });
 
         const initializeResponse = await agent.initialize({
