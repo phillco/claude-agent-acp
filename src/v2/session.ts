@@ -1368,7 +1368,8 @@ export class V2Session implements RequestTarget {
     } else if (
       this.connection.autonomousTurns &&
       state === "running" &&
-      previous !== "running" &&
+      // Permission recovery can come from a background subagent.
+      (previous === undefined || previous === "idle") &&
       !this.foreground &&
       !this.hasPushedPrompt() &&
       !this.stopped.mayDropWork

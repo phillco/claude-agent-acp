@@ -4516,6 +4516,62 @@ describe("ACP v2 core", () => {
       });
     });
 
+    it("keeps the root idle when a background subagent's permission is answered", async () => {
+      let answer = (_: v2.RequestPermissionResponse) => {};
+      const client = v2Client({
+        answerPermission: () => new Promise((resolve) => (answer = resolve)),
+      });
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent, {
+          _meta: { claudeCode: { autonomousTurns: true } },
+        });
+        const child = subagent("child", "toolu_launch", { is_backgrounded: true });
+        claude.send(assistant("msg_launch", [{ type: "text", text: "Launching." }]));
+        claude.send(child.launch());
+        claude.send(child.started());
+        claude.send(result());
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+
+        claude.send(sessionState("requires_action"));
+        const decision = askPermission(claude, "Bash", { command: "make" }, { agentID: "child" });
+        await vi.waitFor(() => expect(client.permissionRequests).toHaveLength(1));
+        expect(client.permissionRequests[0]).toMatchObject({ sessionId: "child" });
+        answer({
+          outcome: {
+            outcome: "selected",
+            optionId: client.permissionRequests[0].options[0].optionId,
+          },
+        });
+        await decision;
+        claude.send(sessionState("running"));
+        claude.send(child.says("Continuing in the background."));
+        await vi.waitFor(() =>
+          expect(updatesOf(client.notifications, "child")).toContainEqual(
+            expect.objectContaining({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Continuing in the background." },
+            }),
+          ),
+        );
+        expect(client.states()).toEqual(["running", "idle"]);
+        const { state } = await agent.request(v2.methods.agent.session.status, {
+          sessionId: response.sessionId,
+        });
+        expect(state).toMatchObject({ state: "idle" });
+        expect(state).not.toHaveProperty("_meta.claudeCode.autonomousTurnId");
+
+        claude.send(assistant("msg_followup", [{ type: "text", text: "Root follow-up." }]));
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle", "running"]));
+        const status = await agent.request(v2.methods.agent.session.status, {
+          sessionId: response.sessionId,
+        });
+        expect(status.state).toMatchObject({
+          state: "running",
+          _meta: { claudeCode: { autonomousTurnId: expect.stringMatching(/^autonomous-turn-/) } },
+        });
+      });
+    });
+
     it("stops a subagent's run on session/cancel of its session, and leaves the parent's work alone", async () => {
       const client = v2Client();
       await client.connect(async (agent) => {
