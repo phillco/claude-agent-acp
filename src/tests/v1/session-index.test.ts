@@ -1694,8 +1694,8 @@ describe("_session/list/subscribe", () => {
   function controlRescans() {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     // These tests cover recovery when no native watch event has arrived.
-    vi.mocked(fsSync.watch).mockImplementation(
-      () => Object.assign(new EventEmitter() as fsSync.FSWatcher, { close: vi.fn() }),
+    vi.mocked(fsSync.watch).mockImplementation(() =>
+      Object.assign(new EventEmitter() as fsSync.FSWatcher, { close: vi.fn() }),
     );
   }
 
