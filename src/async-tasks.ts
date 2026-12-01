@@ -312,8 +312,10 @@ export class AsyncTaskRuntime {
       return;
     }
 
+    const fields = taskProgressFields(message);
+    if (fields.description) task.description = fields.description;
     const progress = {
-      ...taskProgressFields(message),
+      ...fields,
       ...(outputChanged && task.outputFilePath ? { outputFilePath: task.outputFilePath } : {}),
       ...(task.toolCallId !== previousToolCallId && task.toolCallId
         ? { toolCallId: task.toolCallId }
@@ -362,7 +364,14 @@ export class AsyncTaskRuntime {
     this.mergeOutputFilePath(task, message);
     this.mergeToolCallId(task, message);
     // A terminal patch can arrive before the notification's ownership and reason.
-    if (!task.announced && state === task.state && summary) task.terminalSummary = summary;
+    if (
+      !task.announced &&
+      state === task.state &&
+      summary &&
+      (!task.terminalSummary || !genericTaskSummary(task, state, summary))
+    ) {
+      task.terminalSummary = summary;
+    }
     await this.finish(task, state, summary, "event");
     // An earlier terminal patch may already have ended an unannounced task.
     if (task.ambient && task.toolCallId && !task.announced) await this.announce(task);
@@ -1163,6 +1172,13 @@ function taskState(value: unknown): AsyncTaskState | undefined {
   if (value === "failed") return "failed";
   if (value === "killed" || value === "cancelled" || value === "stopped") return "stopped";
   return undefined;
+}
+
+function genericTaskSummary(task: AsyncTask, state: AsyncTaskState, summary: string): boolean {
+  const text = summary.replace(/[.!]$/, "").toLowerCase();
+  return [task.taskType, task.name.toLowerCase(), "task", "background task"].some(
+    (name) => text === `${name} ${state}`,
+  );
 }
 
 function isTerminal(state: AsyncTaskState): state is "completed" | "failed" | "stopped" {

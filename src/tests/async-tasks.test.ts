@@ -1335,6 +1335,43 @@ describe("AsyncTaskRuntime", () => {
       expect(published[1]?.update).toMatchObject({ state: "completed" });
     });
 
+    it("keeps the new Monitor description when a later update carries only a path", async () => {
+      const { runtime, published } = monitorRuntime();
+      await runtime.taskStarted({
+        task_id: "monitor",
+        task_type: "local_monitor",
+        tool_use_id: "monitor-tool",
+        description: "Watch logs",
+      });
+      await runtime.taskProgress({ task_id: "monitor", description: "Watch rotated logs" });
+      await runtime.taskUpdated("monitor", { output_file: "/tmp/tasks/monitor.output" });
+      expect(published.slice(1).map(({ update }) => update)).toMatchObject([
+        { sessionUpdate: "async_task_progress", description: "Watch rotated logs" },
+        { sessionUpdate: "async_task_progress", outputFilePath: "/tmp/tasks/monitor.output" },
+      ]);
+      expect(published.at(-1)?.update).not.toHaveProperty("description");
+    });
+
+    it("keeps a specific terminal patch error when a generic notification identifies its owner", async () => {
+      const { runtime, published } = monitorRuntime();
+      await runtime.taskStarted({ task_id: "monitor", task_type: "local_monitor", ambient: true });
+      await runtime.taskUpdated("monitor", {
+        status: "failed",
+        error: "No read permission on app.log",
+      });
+      await runtime.taskNotification({
+        task_id: "monitor",
+        status: "failed",
+        summary: "Monitor failed",
+        tool_use_id: "monitor-tool",
+      });
+      expect(published.at(-1)?.update).toMatchObject({
+        sessionUpdate: "async_task_state_update",
+        state: "failed",
+        summary: "No read permission on app.log",
+      });
+    });
+
     it.each(["terminal", "paused"] as const)(
       "retains an ambient Monitor's %s state until the SDK supplies its owner",
       async (edge) => {
