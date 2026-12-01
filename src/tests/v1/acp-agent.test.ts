@@ -26908,6 +26908,28 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       );
     });
 
+    it("reports no background work for a Claude Code ambient watcher without a tool owner", async () => {
+      const { agent, asyncTaskUpdates } = await agentWithMeta({ claudeCode: { asyncTasks: true } });
+      injectGeneratorSession(agent, async function* (input) {
+        yield userEcho((await input[Symbol.asyncIterator]().next()).value);
+        yield {
+          type: "system",
+          subtype: "task_started",
+          task_id: "housekeeping",
+          task_type: "local_monitor",
+          is_backgrounded: true,
+          ambient: true,
+          description: "Watch for runtime updates",
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield resultMessage();
+      });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+      expect(asyncTaskUpdates()).toEqual([]);
+    });
+
     const shellNotification = () => ({
       ...taskNotification("bg-1"),
       summary: 'Background command "sleep 20" completed (exit code 0)',

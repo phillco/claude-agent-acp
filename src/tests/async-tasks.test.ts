@@ -1335,6 +1335,21 @@ describe("AsyncTaskRuntime", () => {
       expect(published[1]?.update).toMatchObject({ state: "completed" });
     });
 
+    it("leaves ambient watchers without a tool owner out of the lifecycle", async () => {
+      const { runtime, published } = monitorRuntime();
+      const ambient = { task_type: "local_monitor", ambient: true };
+      await runtime.backgroundTasksChanged([
+        { ...ambient, task_id: "housekeeping-level" },
+        { ...ambient, task_id: "requested" },
+      ]);
+      await runtime.taskStarted({ ...ambient, task_id: "housekeeping-edge" });
+      await runtime.taskStarted({ ...ambient, task_id: "requested", tool_use_id: "monitor-tool" });
+      await runtime.releaseHeld();
+      expect(published.map(({ update }) => update)).toMatchObject([
+        { ...MONITOR_SPAWN, asyncTaskId: "requested" },
+      ]);
+    });
+
     /**
      * Scenario:
      * 1. The SDK starts a `local_monitor` task for a Bash tool call.

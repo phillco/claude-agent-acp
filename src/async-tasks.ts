@@ -17,6 +17,7 @@ type AsyncTask = {
   showInTranscript: boolean;
   /** A Monitor tool call or an SDK `local_monitor` task: published as a monitor the client cannot stop. */
   monitor: boolean;
+  ambient?: boolean;
   outputFilePath?: string;
   toolCallId?: string;
   /**
@@ -55,6 +56,7 @@ type TaskIdentity = { taskId?: unknown; task_id?: unknown };
 const MAX_TOOL_RESULT_PATHS = 500;
 
 export type AsyncTaskStarted = TaskIdentity & {
+  ambient?: boolean;
   taskType?: unknown;
   task_type?: unknown;
   description?: unknown;
@@ -85,6 +87,7 @@ type TaskPatch = {
 };
 
 export type AsyncTaskNotification = TaskIdentity & {
+  ambient?: boolean;
   status?: unknown;
   toolCallId?: unknown;
   tool_use_id?: unknown;
@@ -128,6 +131,7 @@ export function taskProgressFields(message: TaskProgress): TaskProgressFields {
 }
 
 type BackgroundTaskLevel = TaskIdentity & {
+  ambient?: boolean;
   taskType?: unknown;
   task_type?: unknown;
   description?: unknown;
@@ -339,6 +343,7 @@ export class AsyncTaskRuntime {
 
     this.lastNotificationSummary = nonBlankString(message.summary) ?? this.lastNotificationSummary;
     const task = this.task(taskId);
+    task.ambient = message.ambient ?? task.ambient;
     const wasTerminal = isTerminal(task.state);
     const correctsLevelState = wasTerminal && task.terminalSource === "level";
     const previousOutputFilePath = task.outputFilePath;
@@ -629,6 +634,7 @@ export class AsyncTaskRuntime {
   }
 
   private mergeStarted(task: AsyncTask, message: AsyncTaskStarted): void {
+    task.ambient = message.ambient ?? task.ambient;
     task.startedObserved = true;
     const rawTaskType = field(message, "taskType", "task_type");
     if (rawTaskType !== undefined) task.taskType = friendlyTaskType(rawTaskType);
@@ -675,7 +681,7 @@ export class AsyncTaskRuntime {
   /** Sends an update of an announced task. A held task sends it after its spawn. */
   private async whenAnnounced(task: AsyncTask, send: () => Promise<void>): Promise<void> {
     if (task.announced) await send();
-    else if (task.held) task.deferred.push(send);
+    else if (task.held && (task.toolCallId || !task.ambient)) task.deferred.push(send);
   }
 
   private mergePatch(task: AsyncTask, patch: TaskPatch): void {
@@ -688,6 +694,7 @@ export class AsyncTaskRuntime {
   }
 
   private mergeLevel(task: AsyncTask, level: BackgroundTaskLevel): void {
+    task.ambient = level.ambient ?? task.ambient;
     const rawTaskType = field(level, "taskType", "task_type");
     if (rawTaskType !== undefined) task.taskType = friendlyTaskType(rawTaskType);
     if (rawTaskType === "local_monitor") task.monitor = true;
@@ -713,7 +720,7 @@ export class AsyncTaskRuntime {
    * `task_progress`, or `task_notification`, or from the Bash result of a
    * backgrounded command. A held task gets its spawn without the id when it
    * ends first, or when the prompt result ends the model turn
-   * ({@link releaseHeld}). No guess by the command text binds a task.
+   * ({@link releaseHeld}). An ambient watcher must have a tool owner to publish.
    *
    * A task that a `Monitor` tool call started is published as a monitor. The
    * SDK reports it as `local_bash`, so the adapter names it a monitor instead of
@@ -729,6 +736,10 @@ export class AsyncTaskRuntime {
     if (task.announced || task.ignored) return;
     if (!task.toolCallId && !options.withoutToolCall && !isTerminal(task.state)) {
       task.held = true;
+      return;
+    }
+    if (task.ambient && !task.toolCallId) {
+      task.deferred = [];
       return;
     }
     if (task.toolCallId && this.options.toolNameOf?.(task.toolCallId) === "Monitor") {

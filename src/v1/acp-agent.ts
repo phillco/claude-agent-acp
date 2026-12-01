@@ -5411,6 +5411,7 @@ export class ClaudeAcpAgent {
                   is_backgrounded: message.is_backgrounded,
                   workflow_name: message.workflow_name,
                   skip_transcript: message.skip_transcript,
+                  ambient: message.ambient,
                   tool_use_id: message.tool_use_id,
                 });
                 // A foreground command's terminal shows its output as it runs.
@@ -5450,6 +5451,7 @@ export class ClaudeAcpAgent {
                   status: message.status,
                   summary: message.summary,
                   output_file: message.output_file,
+                  ambient: message.ambient,
                   tool_use_id: message.tool_use_id,
                 });
                 if (message.tool_use_id) {
