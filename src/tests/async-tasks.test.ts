@@ -1,3 +1,4 @@
+import { isAirClient } from "../air-extension.js";
 import { describe, expect, it } from "vitest";
 import type { AcpSessionNotification } from "../acp-subagents.js";
 import {
@@ -608,6 +609,12 @@ describe("AsyncTaskRuntime", () => {
       }),
     ).toBe(true);
     expect(clientSupportsAsyncTasks({})).toBe(false);
+  });
+
+  it("detects claudeCode.asyncTasks without making the client AIR", () => {
+    const capabilities = { _meta: { claudeCode: { autonomousTurns: true, asyncTasks: true } } };
+    expect(clientSupportsAsyncTasks(capabilities)).toBe(true);
+    expect(isAirClient(capabilities)).toBe(false);
   });
 
   it("publishes one durable lifecycle with progress and a terminal state", async () => {

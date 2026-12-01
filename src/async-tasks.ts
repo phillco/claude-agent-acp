@@ -133,8 +133,15 @@ type BackgroundTaskLevel = TaskIdentity & {
   description?: unknown;
 };
 
+/** AIR's `asyncTasks` capability, or `_meta.claudeCode.asyncTasks: true` from a client that
+ *  wants task lifecycles without becoming an AIR client (ag's host: it keeps a detached
+ *  session up while a backgrounded Bash runs). */
 export function clientSupportsAsyncTasks(capabilities?: ClientCapabilities | null): boolean {
-  return clientSupportsAirCapability(capabilities, AIR_ASYNC_TASKS_CAPABILITY);
+  const claudeCode = capabilities?._meta?.claudeCode as { asyncTasks?: unknown } | undefined;
+  return (
+    clientSupportsAirCapability(capabilities, AIR_ASYNC_TASKS_CAPABILITY) ||
+    claudeCode?.asyncTasks === true
+  );
 }
 
 /** Publishes async task lifecycles for background work and autonomous turns. */
