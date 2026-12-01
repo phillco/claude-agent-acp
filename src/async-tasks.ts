@@ -200,6 +200,7 @@ export class AsyncTaskRuntime {
 
     const previousOutputFilePath = task.outputFilePath;
     const previousToolCallId = task.toolCallId;
+    const previousDescription = task.description;
     const wasAnnounced = task.announced;
     this.mergeStarted(task, message);
     if (
@@ -213,7 +214,9 @@ export class AsyncTaskRuntime {
     }
     if (
       wasAnnounced &&
-      (task.outputFilePath !== previousOutputFilePath || task.toolCallId !== previousToolCallId)
+      (task.outputFilePath !== previousOutputFilePath ||
+        task.toolCallId !== previousToolCallId ||
+        task.description !== previousDescription)
     ) {
       await this.publishMetadata(task);
     }
@@ -231,12 +234,15 @@ export class AsyncTaskRuntime {
 
     const previousOutputFilePath = task.outputFilePath;
     const previousToolCallId = task.toolCallId;
+    const previousDescription = task.description;
     const wasAnnounced = task.announced;
     this.mergeStarted(task, message);
     await this.announce(task);
     if (
       wasAnnounced &&
-      (task.outputFilePath !== previousOutputFilePath || task.toolCallId !== previousToolCallId)
+      (task.outputFilePath !== previousOutputFilePath ||
+        task.toolCallId !== previousToolCallId ||
+        task.description !== previousDescription)
     ) {
       await this.publishMetadata(task);
     }
@@ -346,7 +352,8 @@ export class AsyncTaskRuntime {
     const state = taskState(message.status);
     if (!taskId || !state || state === "running" || state === "paused") return;
 
-    this.lastNotificationSummary = nonBlankString(message.summary) ?? this.lastNotificationSummary;
+    const summary = nonBlankString(message.summary);
+    this.lastNotificationSummary = summary ?? this.lastNotificationSummary;
     const task = this.task(taskId);
     task.ambient = message.ambient ?? task.ambient;
     const wasTerminal = isTerminal(task.state);
@@ -354,7 +361,9 @@ export class AsyncTaskRuntime {
     const previousOutputFilePath = task.outputFilePath;
     this.mergeOutputFilePath(task, message);
     this.mergeToolCallId(task, message);
-    await this.finish(task, state, nonBlankString(message.summary), "event");
+    // A terminal patch can arrive before the notification's ownership and reason.
+    if (!task.announced && state === task.state && summary) task.terminalSummary = summary;
+    await this.finish(task, state, summary, "event");
     // An earlier terminal patch may already have ended an unannounced task.
     if (task.ambient && task.toolCallId && !task.announced) await this.announce(task);
     if (
@@ -831,15 +840,17 @@ export class AsyncTaskRuntime {
   }
 
   private async publishMetadata(task: AsyncTask): Promise<void> {
-    if (task.outputFilePath || task.toolCallId) {
-      if (isTerminal(task.state)) {
+    const metadata = {
+      ...(task.outputFilePath ? { outputFilePath: task.outputFilePath } : {}),
+      ...(task.toolCallId ? { toolCallId: task.toolCallId } : {}),
+    };
+    if (isTerminal(task.state)) {
+      if (Object.keys(changedFields(task, metadata)).length > 0) {
         await this.publishState(task, task.state, task.terminalSummary);
-      } else {
-        await this.publishProgress(task, {
-          ...(task.outputFilePath ? { outputFilePath: task.outputFilePath } : {}),
-          ...(task.toolCallId ? { toolCallId: task.toolCallId } : {}),
-        });
       }
+      await this.publishProgress(task, { description: task.description });
+    } else {
+      await this.publishProgress(task, { description: task.description, ...metadata });
     }
   }
 

@@ -1345,14 +1345,15 @@ describe("AsyncTaskRuntime", () => {
           ambient: true,
         });
         await runtime.taskUpdated("late-monitor", {
-          status: edge === "terminal" ? "completed" : "paused",
+          status: edge === "terminal" ? "failed" : "paused",
         });
         await runtime.releaseHeld();
         expect(published).toEqual([]);
         if (edge === "terminal") {
           await runtime.taskNotification({
             task_id: "late-monitor",
-            status: "completed",
+            status: "failed",
+            summary: "The watcher lost its input.",
             tool_use_id: "monitor-tool",
           });
         } else {
@@ -1366,7 +1367,8 @@ describe("AsyncTaskRuntime", () => {
             expect.objectContaining({ ...MONITOR_SPAWN, asyncTaskId: "late-monitor" }),
             expect.objectContaining({
               sessionUpdate: "async_task_state_update",
-              state: edge === "terminal" ? "completed" : "paused",
+              state: edge === "terminal" ? "failed" : "paused",
+              ...(edge === "terminal" ? { summary: "The watcher lost its input." } : {}),
             }),
           ]),
         );

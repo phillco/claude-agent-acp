@@ -10858,6 +10858,13 @@ describe("subagent permission attribution (issue #851)", () => {
           update.state === "completed",
       ),
     ).toBe(true);
+    expect(taskUpdates).toContainEqual(
+      expect.objectContaining({
+        sessionUpdate: "async_task_progress",
+        asyncTaskId: "mon-a",
+        description: "Watch a.log",
+      }),
+    );
     await expect(
       agent.stopAsyncTask({ sessionId: "test-session", asyncTaskId: "mon-b" }),
     ).resolves.toEqual({ stopped: false });
