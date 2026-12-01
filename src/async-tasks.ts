@@ -33,6 +33,7 @@ type AsyncTask = {
    */
   held: boolean;
   deferred: (() => Promise<void>)[];
+  pendingState?: { state: "running" | "paused"; error?: string };
   ignored: boolean;
   startedObserved: boolean;
   panelOnlyRecovery: boolean;
@@ -274,7 +275,11 @@ export class AsyncTaskRuntime {
       if (task.state !== state) {
         task.state = state;
         const error = nonBlankString(patch.error);
-        await this.whenAnnounced(task, () => this.publishState(task, state, error));
+        if (task.ambient && !task.announced && !task.toolCallId) {
+          task.pendingState = { state, error };
+        } else {
+          await this.whenAnnounced(task, () => this.publishState(task, state, error));
+        }
       } else if (task.announced && task.outputFilePath !== previousOutputFilePath) {
         await this.publishMetadata(task);
       }
@@ -350,6 +355,8 @@ export class AsyncTaskRuntime {
     this.mergeOutputFilePath(task, message);
     this.mergeToolCallId(task, message);
     await this.finish(task, state, nonBlankString(message.summary), "event");
+    // An earlier terminal patch may already have ended an unannounced task.
+    if (task.ambient && task.toolCallId && !task.announced) await this.announce(task);
     if (
       wasTerminal &&
       !correctsLevelState &&
@@ -555,11 +562,23 @@ export class AsyncTaskRuntime {
   /**
    * Reads the tool results in `content` for the output path of a known task.
    * Only a path that ends with `tasks/<task id>.output` in the result of
-   * the task's own tool call counts. A tool result never creates a task.
+   * the task's own tool call counts. A structured Monitor result can also
+   * identify the task that belongs to its call.
    */
-  async toolResults(content: unknown): Promise<void> {
+  async toolResults(content: unknown, structured?: unknown): Promise<void> {
     if (!this.enabled || !Array.isArray(content)) return;
-    for (const result of content.flatMap(toolResultBlock)) {
+    const results = content.flatMap(toolResultBlock);
+    const succeeded = results.filter((result) => !result.isError);
+    const owner = succeeded.length === 1 ? succeeded[0].toolUseId : undefined;
+    const monitorId = isRecord(structured) ? nonBlankString(structured.taskId) : undefined;
+    if (owner && monitorId && this.options.toolNameOf?.(owner) === "Monitor") {
+      await this.taskBackgrounded({
+        taskId: monitorId,
+        taskType: "local_monitor",
+        toolCallId: owner,
+      });
+    }
+    for (const result of results) {
       const text = textContent(result.content);
       const paths = text ? taskOutputPaths(text) : [];
       if (paths.length === 0) continue;
@@ -768,6 +787,9 @@ export class AsyncTaskRuntime {
       outputFilePath: task.outputFilePath,
       toolCallId: task.toolCallId,
     });
+    const pending = task.pendingState;
+    task.pendingState = undefined;
+    if (pending) await this.publishState(task, pending.state, pending.error);
     for (const send of task.deferred.splice(0)) await send();
     if (isTerminal(task.state)) {
       await this.publishState(task, task.state, task.terminalSummary);

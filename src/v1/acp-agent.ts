@@ -7085,7 +7085,7 @@ export class ClaudeAcpAgent {
                     : {}),
                 });
               }
-              await asyncTasks.toolResults(content);
+              await asyncTasks.toolResults(content, toolUseResult);
               backgroundedToolCalls = backgroundedBashToolCallIds(
                 content,
                 session.toolUseCache,

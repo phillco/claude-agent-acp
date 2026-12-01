@@ -10797,7 +10797,10 @@ describe("subagent permission attribution (issue #851)", () => {
           },
         },
         // The result comes first, so the tool use cache no longer has the tool.
-        monitorResult("monitor-a", "mon-a"),
+        {
+          ...monitorResult("monitor-a", "mon-a"),
+          tool_use_result: { taskId: "mon-a", timeoutMs: 0, persistent: true },
+        },
         // The SDK reports a Monitor task as a background shell.
         system({
           subtype: "task_started",
@@ -10805,7 +10808,7 @@ describe("subagent permission attribution (issue #851)", () => {
           task_type: "local_bash",
           description: "Watch a.log",
           is_backgrounded: true,
-          tool_use_id: "monitor-a",
+          ambient: true,
         }),
         // This task gets its tool call id only from a later progress.
         system({
@@ -10826,7 +10829,6 @@ describe("subagent permission attribution (issue #851)", () => {
         system({
           subtype: "task_notification",
           task_id: "mon-a",
-          tool_use_id: "monitor-a",
           status: "completed",
           output_file: "",
           summary: "done",

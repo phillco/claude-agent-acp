@@ -1335,6 +1335,44 @@ describe("AsyncTaskRuntime", () => {
       expect(published[1]?.update).toMatchObject({ state: "completed" });
     });
 
+    it.each(["terminal", "paused"] as const)(
+      "retains an ambient Monitor's %s state until the SDK supplies its owner",
+      async (edge) => {
+        const { runtime, published } = monitorRuntime();
+        await runtime.taskStarted({
+          task_id: "late-monitor",
+          task_type: "local_monitor",
+          ambient: true,
+        });
+        await runtime.taskUpdated("late-monitor", {
+          status: edge === "terminal" ? "completed" : "paused",
+        });
+        await runtime.releaseHeld();
+        expect(published).toEqual([]);
+        if (edge === "terminal") {
+          await runtime.taskNotification({
+            task_id: "late-monitor",
+            status: "completed",
+            tool_use_id: "monitor-tool",
+          });
+        } else {
+          await runtime.taskProgress({
+            task_id: "late-monitor",
+            tool_use_id: "monitor-tool",
+          });
+        }
+        expect(published.map(({ update }) => update)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ ...MONITOR_SPAWN, asyncTaskId: "late-monitor" }),
+            expect.objectContaining({
+              sessionUpdate: "async_task_state_update",
+              state: edge === "terminal" ? "completed" : "paused",
+            }),
+          ]),
+        );
+      },
+    );
+
     it("leaves ambient watchers without a tool owner out of the lifecycle", async () => {
       const { runtime, published } = monitorRuntime();
       const ambient = { task_type: "local_monitor", ambient: true };
