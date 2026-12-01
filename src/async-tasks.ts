@@ -363,6 +363,7 @@ export class AsyncTaskRuntime {
     const previousOutputFilePath = task.outputFilePath;
     this.mergeOutputFilePath(task, message);
     this.mergeToolCallId(task, message);
+    this.resolveMonitorOwner(task);
     // A terminal patch can arrive before the notification's ownership and reason.
     if (
       !task.announced &&
@@ -614,6 +615,12 @@ export class AsyncTaskRuntime {
     }
   }
 
+  private resolveMonitorOwner(task: AsyncTask): void {
+    if (task.toolCallId && this.options.toolNameOf?.(task.toolCallId) === "Monitor") {
+      task.monitor = true;
+    }
+  }
+
   /**
    * Sends the spawn of each held task without a tool call id. The prompt
    * result ends the model turn, and the result of the tool call that started a
@@ -779,9 +786,7 @@ export class AsyncTaskRuntime {
       task.deferred = [];
       return;
     }
-    if (task.toolCallId && this.options.toolNameOf?.(task.toolCallId) === "Monitor") {
-      task.monitor = true;
-    }
+    this.resolveMonitorOwner(task);
     if (task.monitor) {
       task.taskType = "monitor";
       task.showInTranscript = false;
@@ -1176,9 +1181,12 @@ function taskState(value: unknown): AsyncTaskState | undefined {
 
 function genericTaskSummary(task: AsyncTask, state: AsyncTaskState, summary: string): boolean {
   const text = summary.replace(/[.!]$/, "").toLowerCase();
-  return [task.taskType, task.name.toLowerCase(), "task", "background task"].some(
-    (name) => text === `${name} ${state}`,
-  );
+  return [
+    task.monitor ? "monitor" : task.taskType,
+    task.name.toLowerCase(),
+    "task",
+    "background task",
+  ].some((name) => text === `${name} ${state}`);
 }
 
 function isTerminal(state: AsyncTaskState): state is "completed" | "failed" | "stopped" {

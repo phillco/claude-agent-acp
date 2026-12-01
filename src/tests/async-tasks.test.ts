@@ -1352,25 +1352,33 @@ describe("AsyncTaskRuntime", () => {
       expect(published.at(-1)?.update).not.toHaveProperty("description");
     });
 
-    it("keeps a specific terminal patch error when a generic notification identifies its owner", async () => {
-      const { runtime, published } = monitorRuntime();
-      await runtime.taskStarted({ task_id: "monitor", task_type: "local_monitor", ambient: true });
-      await runtime.taskUpdated("monitor", {
-        status: "failed",
-        error: "No read permission on app.log",
-      });
-      await runtime.taskNotification({
-        task_id: "monitor",
-        status: "failed",
-        summary: "Monitor failed",
-        tool_use_id: "monitor-tool",
-      });
-      expect(published.at(-1)?.update).toMatchObject({
-        sessionUpdate: "async_task_state_update",
-        state: "failed",
-        summary: "No read permission on app.log",
-      });
-    });
+    it.each(["local_monitor", "local_bash"])(
+      "keeps a specific terminal patch error when a generic notification identifies a Monitor reported as %s",
+      async (task_type) => {
+        const { runtime, published } = monitorRuntime();
+        await runtime.taskStarted({
+          task_id: "monitor",
+          task_type,
+          is_backgrounded: true,
+          ambient: true,
+        });
+        await runtime.taskUpdated("monitor", {
+          status: "failed",
+          error: "No read permission on app.log",
+        });
+        await runtime.taskNotification({
+          task_id: "monitor",
+          status: "failed",
+          summary: "Monitor failed",
+          tool_use_id: "monitor-tool",
+        });
+        expect(published.at(-1)?.update).toMatchObject({
+          sessionUpdate: "async_task_state_update",
+          state: "failed",
+          summary: "No read permission on app.log",
+        });
+      },
+    );
 
     it.each(["terminal", "paused"] as const)(
       "retains an ambient Monitor's %s state until the SDK supplies its owner",
