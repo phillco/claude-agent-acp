@@ -1,13 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { randomUUID } from "crypto";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { ModelInfo, Query } from "@anthropic-ai/claude-agent-sdk";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 import {
   aliasResumedModelRow,
   resolveModelPreference,
   applyAvailableModelsAllowlist,
   deniedModelIds,
+  getAvailableModels,
   matchResumedModel,
   modelEntryFor,
 } from "../session-model.js";
@@ -277,6 +278,85 @@ describe("matchResumedModel", () => {
     const result = matchResumedModel(LIVE_SHAPED_MODELS, "claude-gpt-99");
     expect(result.value).toBe("claude-gpt-99");
     expect(result.displayName).toBe("claude-gpt-99");
+  });
+});
+
+describe("getAvailableModels model precedence", () => {
+  beforeEach(() => vi.stubEnv("ANTHROPIC_MODEL", undefined));
+  afterEach(() => vi.unstubAllEnvs());
+
+  // What CLI 2.1.321 lists after resuming a session on Fable 5.2, with the
+  // resumed row under its alias (`aliasResumedModelRow`).
+  const RESUMED_ON_FABLE: ModelInfo[] = [
+    ...LIVE_SHAPED_MODELS,
+    {
+      value: "fable",
+      resolvedModel: "claude-fable-5-2",
+      displayName: "Fable",
+      description: "Fable 5.2",
+    },
+  ];
+
+  async function available(
+    models: ModelInfo[],
+    { settingsModel, resumed }: { settingsModel?: string; resumed?: { model?: string } },
+  ) {
+    const setModel = vi.fn();
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      models,
+      models,
+      { getSettings: () => (settingsModel ? { model: settingsModel } : {}) },
+      { log: vi.fn(), error: vi.fn() },
+      resumed !== undefined,
+      "precedence-test",
+      resumed?.model,
+    );
+    return { currentModelId: state.currentModelId, setModel };
+  }
+
+  it.each([
+    ["Sonnet", LIVE_SHAPED_MODELS, "claude-sonnet-5", "sonnet"],
+    ["Fable 5.2", RESUMED_ON_FABLE, "claude-fable-5-2", "fable"],
+  ])(
+    "keeps a resumed %s session on its transcript model over settings.model",
+    async (_name, models, transcriptModel, expected) => {
+      const { currentModelId, setModel } = await available(models, {
+        settingsModel: "opus",
+        resumed: { model: transcriptModel },
+      });
+
+      expect(currentModelId).toBe(expected);
+      expect(setModel).not.toHaveBeenCalled();
+    },
+  );
+
+  it("lets ANTHROPIC_MODEL override a resumed session's transcript model", async () => {
+    vi.stubEnv("ANTHROPIC_MODEL", "haiku");
+
+    const { currentModelId, setModel } = await available(LIVE_SHAPED_MODELS, {
+      settingsModel: "opus",
+      resumed: { model: "claude-sonnet-5" },
+    });
+
+    expect(currentModelId).toBe("haiku");
+    expect(setModel).toHaveBeenCalledWith("haiku");
+  });
+
+  it("applies settings.model to a resumed session without a transcript model", async () => {
+    const { currentModelId, setModel } = await available(LIVE_SHAPED_MODELS, {
+      settingsModel: "sonnet",
+      resumed: {},
+    });
+
+    expect(currentModelId).toBe("sonnet");
+    expect(setModel).toHaveBeenCalledWith("sonnet");
+  });
+
+  it("applies settings.model to a new session", async () => {
+    const { currentModelId } = await available(LIVE_SHAPED_MODELS, { settingsModel: "sonnet" });
+
+    expect(currentModelId).toBe("sonnet");
   });
 });
 

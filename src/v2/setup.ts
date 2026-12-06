@@ -54,7 +54,7 @@ export function withClientHooks(
  * a resumed session's model row under its family alias (`aliasResumedModelRow`),
  * narrowed by the settings' `availableModels` allowlist and then by the
  * provider (`narrow`), with the current model from `ANTHROPIC_MODEL`, the
- * settings' `model`, or the transcript of a resumed session
+ * transcript of a resumed session, or the settings' `model`
  * (`getAvailableModels`, which sets it on the query when needed), and the
  * current model's capabilities, also for a resumed model outside the
  * allowlist (`withCurrentModelInfo`).

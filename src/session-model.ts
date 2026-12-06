@@ -720,10 +720,15 @@ export async function getAvailableModels(
 
   let currentModel = models[0];
   let resolvedFromInput: string | undefined;
+  // A resumed session with a transcript model keeps that model, as the CLI's
+  // own `--resume` does: `settings.model` only picks the model of a new
+  // conversation. Re-asserting it would switch models mid-conversation and
+  // drop the prompt cache.
+  const resumedWithModel = isResumedSession && Boolean(resumedModelHint);
   // Model priority (highest to lowest):
   // 1. ANTHROPIC_MODEL environment variable
-  // 2. settings.model (user configuration)
-  // 3. the resumed session's live model (resumed sessions only)
+  // 2. the resumed session's transcript model (resumed sessions only)
+  // 3. settings.model (user configuration)
   // 4. models[0] (default first model)
   if (process.env.ANTHROPIC_MODEL) {
     const match = resolveModelPreference(models, process.env.ANTHROPIC_MODEL);
@@ -731,7 +736,7 @@ export async function getAvailableModels(
       currentModel = match;
       resolvedFromInput = process.env.ANTHROPIC_MODEL;
     }
-  } else if (typeof settings.model === "string") {
+  } else if (!resumedWithModel && typeof settings.model === "string") {
     const match = resolveSettingsModel(models, settings.model, logger);
     if (match) {
       currentModel = match;
@@ -758,8 +763,9 @@ export async function getAvailableModels(
   //      allowlist rewrite was involved, and the SDK (which reads the same
   //      ANTHROPIC_MODEL / settings.json) will have arrived at the same entry.
   //      This only holds for fresh sessions: a resumed session lands on the
-  //      transcript's model regardless of env/settings, so the override must
-  //      be re-asserted to keep the reported model truthful.
+  //      transcript's model regardless of env/settings, so an ANTHROPIC_MODEL
+  //      override (or settings.model on a resume without a transcript model)
+  //      must be re-asserted to keep the reported model truthful.
   // Anything else (fuzzy match, allowlist-synthesized value, alias) gets a
   // setModel call so we don't drift from the user's intended pin.
   // Case (a) does not hold when `narrowToGatewayModels` left the SDK on a
