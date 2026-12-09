@@ -743,6 +743,21 @@ export class SessionIndexService {
     });
   }
 
+  /** Runs `mutation`, which rewrites or deletes the transcripts of
+   *  `sessionId` in place, after the session's other transcript changes, then
+   *  drops what the index cached of them and tells the list subscriptions. */
+  rewrite<T>(sessionId: string, mutation: () => Promise<T>): Promise<T> {
+    return this.exclusive(sessionId, async () => {
+      const before = await this.index.findTranscripts(sessionId, { includeEmpty: true });
+      try {
+        return await mutation();
+      } finally {
+        this.index.invalidate(before);
+        this.subscriptions?.sessionWritten(sessionId);
+      }
+    });
+  }
+
   /** `_session/list/subscribe`: pushes the changed rows of `cwd` (an
    *  absolute path) until {@link unsubscribeList} or {@link dispose}. */
   subscribeList(cwd: string): Promise<ListSubscribeResponse> {

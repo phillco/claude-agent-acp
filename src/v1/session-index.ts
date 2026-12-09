@@ -356,6 +356,12 @@ export class SessionIndexConnection {
     return {};
   }
 
+  /** Rewrites the transcript of a session in place (see
+   *  {@link SessionIndexService.rewrite}), for every client. */
+  rewriteTranscript<T>(sessionId: string, mutation: () => Promise<T>): Promise<T> {
+    return (this.service ?? this.writer()).rewrite(sessionId, mutation);
+  }
+
   private writer(): SessionIndexService {
     this.transcripts ??= transcriptWriter(this.host.agent.logger);
     return this.transcripts;

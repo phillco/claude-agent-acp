@@ -554,6 +554,7 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
       expect(initialize.agentCapabilities._meta.claudeCode).toEqual({
         promptQueueing: true,
         queuedPromptCancel: true,
+        rewindTurn: true,
       });
       expect(initialize._meta).toEqual({ steering: { supported: true } });
     });

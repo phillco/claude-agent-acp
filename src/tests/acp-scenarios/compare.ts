@@ -48,6 +48,9 @@
  *   `agentCapabilities._meta.claudeCode.queuedPromptCancel`, which origin/main
  *   did not: `$/cancel_request` on a queued `session/prompt` now withdraws
  *   that prompt alone.
+ * - The `initialize` response also advertises
+ *   `agentCapabilities._meta.claudeCode.rewindTurn`, which origin/main did
+ *   not: the agent now serves `_session/rewind_turn`.
  * - A SandboxNetworkAccess tool call is settled by a `tool_call_update` with
  *   only its final `status` once its permission request is answered. The
  *   callback runs nothing, so origin/main never settled the call (see
@@ -350,16 +353,19 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       .map(withoutTextBlockStart)
       .map((record) =>
         withoutClaudeCodeCapability(
-          withoutAgentCapability(
+          withoutClaudeCodeCapability(
             withoutAgentCapability(
-              withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
-              "auth",
-              "status",
+              withoutAgentCapability(
+                withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
+                "auth",
+                "status",
+              ),
+              "mcpCapabilities",
+              "acp",
             ),
-            "mcpCapabilities",
-            "acp",
+            "queuedPromptCancel",
           ),
-          "queuedPromptCancel",
+          "rewindTurn",
         ),
       ),
   );
