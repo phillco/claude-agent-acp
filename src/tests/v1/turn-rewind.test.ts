@@ -98,6 +98,8 @@ function setup(overrides: Partial<FakeSession> = {}) {
   return { session, state, host, respawns, order, rewinder };
 }
 
+type RewriteMutation = (sessionId: string, mutation: () => Promise<unknown>) => Promise<unknown>;
+
 const rewind = (rewinder: TurnRewinder<FakeSession>, promptUuid = PROMPT) =>
   rewinder.rewind({ sessionId: SESSION_ID, promptUuid });
 
@@ -107,12 +109,20 @@ async function writeTurnTwo(after: Record<string, unknown>[] = []) {
     { type: "custom-title", customTitle: "Kept title", sessionId: SESSION_ID },
     transcriptUser("u1", "first"),
     transcriptAssistant("a1", "first answer"),
-    transcriptUser(PROMPT, "second"),
+    transcriptUser(PROMPT, "second", { promptId: TURN_PROMPT_ID }),
     ...after,
   ]);
 }
 
-const interruptMarker = transcriptUser("int", "[Request interrupted by user]");
+/** The `promptId` Claude Code stamps on every user record of the cancelled turn. */
+const TURN_PROMPT_ID = "turn-prompt-id";
+
+/** The interruption record as Claude Code 2.1.318 stores it after the turn's last record. */
+const interruptMarker = transcriptUser("int", "", {
+  message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+  promptId: TURN_PROMPT_ID,
+  interruptedMessageId: "msg_a2",
+});
 
 async function readRecords(): Promise<Record<string, unknown>[]> {
   const text = await fs.readFile(transcriptPath(), "utf8");
@@ -261,7 +271,7 @@ describe("TurnRewinder: turn 2+", () => {
     expect(t.order).toEqual(["cancelsSettled", "closeQuery", "rewrite", "respawn:resumeAt"]);
   });
 
-  it.each([
+  it.each<[string, Record<string, unknown>]>([
     [
       "tool execution",
       {
@@ -284,10 +294,31 @@ describe("TurnRewinder: turn 2+", () => {
       "another user message",
       { type: "attachment", uuid: "q", attachment: { type: "queued_command", prompt: "x" } },
     ],
+    // Human messages that quote the interruption text.
+    ...[
+      { origin: { kind: "human" }, promptId: "later-prompt-id" },
+      { promptId: "later-prompt-id" },
+      { parentUuid: "u1" },
+    ].map((extra): [string, Record<string, unknown>] => [
+      "another user message",
+      transcriptUser("u3", "", {
+        ...extra,
+        message: {
+          role: "user",
+          content: [{ type: "text", text: "[Request interrupted by user]" }],
+        },
+      }),
+    ]),
+    [
+      "another user message",
+      transcriptUser("u3", "[Request interrupted by user] then carry on", {
+        promptId: TURN_PROMPT_ID,
+      }),
+    ],
   ])(
     "keeps the transcript and resumes plainly when it has %s after the prompt",
     async (what, record) => {
-      await writeTurnTwo([interruptMarker, record as Record<string, unknown>]);
+      await writeTurnTwo([interruptMarker, record]);
       const before = await fs.readFile(transcriptPath(), "utf8");
       const t = setup();
       const response = await rewind(t.rewinder);
@@ -319,6 +350,21 @@ describe("TurnRewinder: turn 2+", () => {
     expect(response).toMatchObject({ rewound: false, historyChanged: true });
     expect(response.reason).toMatch(/spawn failed/);
     expect(JSON.stringify(await readRecords())).not.toContain(PROMPT);
+  });
+
+  it("reports the changed history when the transcript rewrite and the restart both fail", async () => {
+    await writeTurnTwo([interruptMarker]);
+    const t = setup();
+    vi.mocked(t.host.rewriteTranscript as RewriteMutation).mockImplementationOnce(
+      async (_, mutation) => {
+        await mutation();
+        throw new Error("index invalidation failed");
+      },
+    );
+    t.host.respawn.mockRejectedValue(new Error("spawn failed"));
+    const response = await rewind(t.rewinder);
+    expect(response).toMatchObject({ rewound: false, historyChanged: true });
+    expect(response.reason).toMatch(/index invalidation failed.*spawn failed/);
   });
 
   it("cuts nothing when the old process does not exit in time", async () => {
@@ -364,7 +410,7 @@ describe("TurnRewinder: turn 1", () => {
   async function writeTurnOne(after: Record<string, unknown>[] = []) {
     await writeTranscript(projectDir, SESSION_ID, [
       { type: "queue-operation", operation: "enqueue", sessionId: SESSION_ID },
-      transcriptUser(PROMPT, "first"),
+      transcriptUser(PROMPT, "first", { promptId: TURN_PROMPT_ID }),
       interruptMarker,
       ...after,
     ]);

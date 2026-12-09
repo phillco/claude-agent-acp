@@ -109,9 +109,11 @@ export function settledPromptRefusal(
  *  prompt was written must survive the cut. */
 const KEPT_METADATA_TYPES = new Set(["custom-title", "agent-name"]);
 
-/** The text of the user message Claude Code stores when a turn is interrupted
- *  (`[Request interrupted by user]`, `[Request interrupted by user for tool use]`). */
-const INTERRUPT_MARKER = "[Request interrupted by user";
+/** The texts of the user message Claude Code stores when a turn is interrupted. */
+const INTERRUPT_TEXTS = new Set([
+  "[Request interrupted by user]",
+  "[Request interrupted by user for tool use]",
+]);
 
 const TOOL_BLOCK_TYPES = new Set([
   "tool_use",
@@ -162,9 +164,37 @@ function originKind(record: TranscriptRecord): string | undefined {
   return typeof kind === "string" ? kind : undefined;
 }
 
+/** The cancelled turn as stored so far: the uuids of the prompt and of the
+ *  records after it that belong to the turn, and the prompt's `promptId`. */
+type StoredTurn = { uuids: Set<string>; promptId: unknown };
+
+/**
+ * Whether `record` is the interruption marker Claude Code stored for the
+ * cancelled turn. Claude Code writes it as a user message with one text block
+ * of exactly an {@link INTERRUPT_TEXTS} text, no `origin` and no `isMeta`,
+ * parented on a record of the turn. Recent versions also stamp the turn's
+ * `promptId` on it; older ones omit it. A human message that quotes the text
+ * has an `origin` (`{ kind: "human" }` from the SDK), its own `promptId`, or
+ * other content.
+ */
+function isInterruptRecord(record: TranscriptRecord, turn: StoredTurn): boolean {
+  if (record.origin !== undefined || record.isMeta === true) return false;
+  const blocks = contentBlocks(record);
+  const block = blocks[0] as { type?: unknown; text?: unknown } | undefined;
+  if (blocks.length !== 1 || block?.type !== "text" || !INTERRUPT_TEXTS.has(String(block.text))) {
+    return false;
+  }
+  if (typeof record.parentUuid !== "string" || !turn.uuids.has(record.parentUuid)) return false;
+  return (
+    typeof record.promptId !== "string" ||
+    typeof turn.promptId !== "string" ||
+    record.promptId === turn.promptId
+  );
+}
+
 /** Why `record`, stored after the cancelled prompt, is not part of the
  *  cancelled turn; undefined when a rewind may drop it. */
-function foreignRecordReason(record: TranscriptRecord): string | undefined {
+function foreignRecordReason(record: TranscriptRecord, turn: StoredTurn): string | undefined {
   if (record.isSidechain === true) return "a subagent entry";
   const type = record.type;
   if (
@@ -180,7 +210,7 @@ function foreignRecordReason(record: TranscriptRecord): string | undefined {
     if (originKind(record) === "task-notification" || text.includes("<task-notification>")) {
       return "a task notification";
     }
-    if (text.trimStart().startsWith(INTERRUPT_MARKER)) return undefined;
+    if (isInterruptRecord(record, turn)) return undefined;
     // Context Claude Code stores with the prompt itself, such as a hook's.
     if (record.isMeta === true && originKind(record) === undefined) return undefined;
     return "another user message";
@@ -234,19 +264,21 @@ export async function inspectTranscript(
   if (!lines) return ABSENT;
   const at = lines.findIndex(({ record }) => record?.type === "user" && record.uuid === promptUuid);
   if (at === -1) return ABSENT;
+  const { offset, record: prompt } = lines[at]!;
+  const turn: StoredTurn = { uuids: new Set([promptUuid]), promptId: prompt!.promptId };
   const keep: string[] = [];
   for (const { record, text } of lines.slice(at + 1)) {
     if (!record) continue;
-    const reason = foreignRecordReason(record);
+    const reason = foreignRecordReason(record, turn);
     if (reason) {
       return {
         kind: "foreign",
         reason: `intervening session activity (${reason} after the prompt)`,
       };
     }
+    if (typeof record.uuid === "string") turn.uuids.add(record.uuid);
     if (KEPT_METADATA_TYPES.has(String(record.type))) keep.push(text);
   }
-  const { offset, record: prompt } = lines[at]!;
   if (typeof prompt!.parentUuid === "string" && prompt!.parentUuid) {
     return { kind: "truncate", offset, parentUuid: prompt!.parentUuid, keep };
   }
@@ -456,14 +488,22 @@ export class TurnRewinder<S extends RewindableSession> {
     } catch (error) {
       // The query is closed: it must come back whatever the transcript holds.
       this.host.logError(`Session ${sessionId}: rewriting the transcript failed`, error);
-      await this.host.respawn(sessionId, session, { kind: "resume" });
+      let reason = `The transcript could not be rewritten: ${errorText(error)}`;
+      try {
+        await this.host.respawn(sessionId, session, { kind: "resume" });
+      } catch (respawnError) {
+        // Reported, not thrown: a throw would hide `historyChanged`.
+        this.host.logError(
+          `Session ${sessionId}: could not restart after the failed rewrite`,
+          respawnError,
+        );
+        reason += `. Claude Code could not restart either: ${errorText(respawnError)}. Load the session again to continue.`;
+      }
       return {
         rewound: false,
         // A failed cut or delete can have changed part of the history.
         ...(rewriting ? { historyChanged: true } : {}),
-        reason: `The transcript could not be rewritten: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+        reason,
       };
     }
 
@@ -513,13 +553,17 @@ export class TurnRewinder<S extends RewindableSession> {
       return {
         rewound: false,
         historyChanged: true,
-        reason: `The history was rewound, but Claude Code could not restart: ${
-          error instanceof Error ? error.message : String(error)
-        }. Load the session again to continue.`,
+        reason: `The history was rewound, but Claude Code could not restart: ${errorText(
+          error,
+        )}. Load the session again to continue.`,
       };
     }
     return { rewound: true, historyChanged: true };
   }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function refused(reason: string): RewindTurnResponse {
