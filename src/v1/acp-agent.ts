@@ -620,6 +620,22 @@ const TURN_NO_RESULT_MESSAGE =
   "The turn ended without a result: the agent went idle while this prompt was still in flight " +
   "(e.g. the model stream dropped mid-turn). Any partial output may be incomplete; please retry.";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A client-chosen uuid for the prompt's user message (`_meta.claudeCode.promptUuid`): it
+ *  becomes the transcript record's uuid, so a client can anchor the prompt it prints before
+ *  Claude Code writes it (ag's durable scroll anchors, agentd's feed). Anything but a uuid is
+ *  ignored. */
+export function clientPromptUuid(params: {
+  _meta?: { [key: string]: unknown } | null;
+}): `${string}-${string}-${string}-${string}-${string}` | undefined {
+  const claudeCode = params._meta?.claudeCode as Record<string, unknown> | undefined;
+  const uuid = claudeCode?.promptUuid;
+  return typeof uuid === "string" && UUID_RE.test(uuid)
+    ? (uuid.toLowerCase() as `${string}-${string}-${string}-${string}-${string}`)
+    : undefined;
+}
+
 /** `outcome` with the turn's prompt uuid in `_meta.claudeCode.promptUuid`,
  *  which `_session/rewind_turn` takes. */
 function withPromptUuid(outcome: TurnOutcome, promptUuid: string): TurnOutcome {
@@ -2631,7 +2647,7 @@ export class ClaudeAcpAgent {
     }
 
     const userMessage = promptToClaude(params);
-    const promptUuid = randomUUID();
+    const promptUuid = clientPromptUuid(params) ?? randomUUID();
     userMessage.uuid = promptUuid;
 
     // Local-only commands (e.g. `/clear`) return a result without replaying the

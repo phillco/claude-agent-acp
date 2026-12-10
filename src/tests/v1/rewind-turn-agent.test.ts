@@ -99,6 +99,24 @@ describe("prompt responses of a client that takes prompt uuids", () => {
     expect(response._meta?.claudeCode).toEqual({ promptUuid: t.echoed[0] });
   });
 
+  it("stamp a client-chosen prompt uuid on the user message", async () => {
+    const t = setup();
+    const uuid = "0b9a3f8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+    const prompt = t.agent.prompt({ ...text("hi"), _meta: { claudeCode: { promptUuid: uuid } } });
+    await vi.waitFor(() => expect(t.echoed).toEqual([uuid]));
+    t.release();
+    expect((await prompt)._meta?.claudeCode).toEqual({ promptUuid: uuid });
+  });
+
+  it("ignore a client prompt uuid that isn't one", async () => {
+    const t = setup();
+    const prompt = t.agent.prompt({ ...text("hi"), _meta: { claudeCode: { promptUuid: "nope" } } });
+    await vi.waitFor(() => expect(t.echoed).toHaveLength(1));
+    expect(t.echoed[0]).not.toBe("nope");
+    t.release();
+    await prompt;
+  });
+
   it("mark a prompt cancelled before it was queued alreadyClean", async () => {
     const t = setup();
     const response = await t.agent.prompt(text("hi"), "client", undefined, () => true);
