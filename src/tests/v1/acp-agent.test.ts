@@ -19497,6 +19497,26 @@ describe("assembled assistant text fallback", () => {
       ).toEqual(messages.map(() => ({ textBlockStart: true })));
     });
 
+    it("that starts with text sends that text once", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      injectSession(agent, [
+        messageStart("msg-thinking"),
+        streamEvent({
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "thinking", thinking: "I'll run ", signature: "" },
+        }),
+        thinkingDelta("the tests.\n\n"),
+        streamEvent({ type: "content_block_stop", index: 0 }),
+        result(),
+        idle,
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+      expect(thoughtChunkTexts(updates)).toEqual([thinking]);
+    });
+
     it("of the narration kind replays as an agent_message_chunk", async () => {
       const { agent, updates } = createMockAgentWithCapture();
       vi.mocked(getSessionMessages).mockResolvedValueOnce([

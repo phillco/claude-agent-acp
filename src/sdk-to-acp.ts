@@ -789,6 +789,8 @@ export function streamEventToAcpNotifications(
   switch (event.type) {
     case "content_block_start": {
       const block = event.content_block;
+      // Held like its deltas: `completedThinking` sends the block whole.
+      if (streamedBlocks && block.type === "thinking") return [];
       if (
         streamedToolInputs &&
         (block.type === "tool_use" ||
