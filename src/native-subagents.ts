@@ -3,6 +3,7 @@ import {
   type SessionConfigOption,
   type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
+import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import type { AcpSessionNotification, SubagentForm, SubagentState } from "./acp-subagents.js";
@@ -10,6 +11,7 @@ import { AIR_SUBAGENT_KEY, airExtensionMeta } from "./air-extension.js";
 import { orderedConfigOptions } from "./session-config-options.js";
 import { MODEL_CONFIG_ID } from "./session-model.js";
 import { isFinalToolCallStatus } from "./tool-calls/renderer.js";
+import { childTaskState, type TaskState } from "./tools.js";
 
 /** The work state of a child, as the RFD's `subagent_update.state` carries it. */
 export type WorkState = NonNullable<
@@ -56,7 +58,7 @@ export type NativeSubagent = {
   promptIds?: Set<string>;
   /** The RFD form: the calls that delegated to the child, whose runs ended. */
   endedRuns?: Set<string>;
-  /** The RFD form: the calls that delegated to the child, whose runs handed back a report. */
+  /** The calls that delegated to the child, whose runs handed back a report. */
   handedBack?: Set<string>;
   /** Whether a message of it came (see `NativeSubagentRuntime.messageCame`). */
   heard?: boolean;
@@ -77,6 +79,8 @@ export type NativeSubagent = {
   announcePromise?: Promise<void>;
   /** Connection-local: serializes the child's `cwd` reports; never serialized on the wire. */
   cwdPublishing?: Promise<void>;
+  /** The child's own Task* list, which its plan shows (see `NativeSubagentRuntime.taskStateOf`). */
+  taskState?: TaskState;
   /** Connection-local single-flight state; never serialized on the wire. */
   terminalPromise?: Promise<void>;
 };
@@ -87,6 +91,13 @@ export type NativeSubagentSession = {
   nativeSubagentsByTaskId?: Map<string, NativeSubagent>;
   nativeSubagentTaskIdByToolUseId?: Map<string, string>;
   nativeSubagentParentByToolUseId?: Map<string, string>;
+  /**
+   * The session's live background tasks, by task id, with the subagent task
+   * that launched each one (`task_started.parent_task_id`). An entry with
+   * `endedPerLevel` is kept only for attribution: Claude Code no longer lists
+   * the task. See {@link NativeSubagentRuntime.finishTask}.
+   */
+  liveBackgroundTasks?: ReadonlyMap<string, { parentTaskId?: string; endedPerLevel?: unknown }>;
 };
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
@@ -350,6 +361,18 @@ export class NativeSubagentRuntime {
     this.rememberTarget(routed);
     const shown = this.routeRfdSendMessage(routed, forcedSessionId);
     return shown && this.withTarget(shown);
+  }
+
+  /**
+   * The Task* list of the announced child that the Agent call
+   * `parentToolUseId` started: its own, which its plan shows (see
+   * `childTaskState`). The root's list `root` for the root conversation, a
+   * client without child sessions, and a child not announced yet.
+   */
+  taskStateOf(parentToolUseId: string | null | undefined, root: TaskState): TaskState {
+    const child = parentToolUseId ? this.childByParentToolUse.get(parentToolUseId) : undefined;
+    if (!this.enabled || !child?.announced) return root;
+    return (child.taskState ??= childTaskState(root));
   }
 
   /**
@@ -713,8 +736,8 @@ export class NativeSubagentRuntime {
       await this.reportConfiguration(announcedChild.sessionId, update.configOptions, update._meta);
       return null;
     }
-    if (this.form === "rfd" && announcedChild?.announced) {
-      const handback = await this.routeRfdHandback(notification, announcedChild);
+    if (announcedChild?.announced) {
+      const handback = await this.routeHandback(notification, announcedChild);
       if (handback !== undefined) return handback;
     }
     if (owner) return this.toChild(owner, notification, toolCallId);
@@ -793,7 +816,7 @@ export class NativeSubagentRuntime {
     return (async () => {
       for (const [taskId, held] of ended) {
         this.heldEnds.delete(taskId);
-        await this.finishTask(taskId, held.status, deliver, undefined, held.end);
+        await this.endTask(taskId, held.status, deliver, undefined, held.end);
       }
     })();
   }
@@ -816,6 +839,50 @@ export class NativeSubagentRuntime {
     if (task.parentTaskId === undefined) return this.rootSessionId;
     const parent = this.children.get(task.parentTaskId);
     return parent?.announced ? parent.sessionId : undefined;
+  }
+
+  /** A launch result can carry the report even when the SDK sends no child stream. */
+  async toolResult(message: SDKUserMessage): Promise<void> {
+    if (!this.enabled || !Array.isArray(message.message.content)) return;
+    const results = message.message.content.filter((block) => block.type === "tool_result");
+    const result = results[0];
+    if (results.length !== 1 || result?.type !== "tool_result" || result.is_error) return;
+    const text = handbackReportText(message.tool_use_result);
+    if (text === undefined) return;
+    const launchId = result.tool_use_id;
+    const child = this.childByParentToolUse.get(launchId);
+    if (!child) return;
+    await this.announce(child);
+    if (child.handedBack?.has(launchId)) return;
+    await this.publishHandback(child, launchId, text, `${launchId}:handback`);
+  }
+
+  private async publishHandback(
+    child: NativeSubagent,
+    delegationId: string,
+    text: string,
+    messageId: string,
+  ): Promise<void> {
+    (child.handedBack ??= new Set()).add(delegationId);
+    if (this.form === "air") {
+      await this.publish({
+        sessionId: child.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId,
+          content: { type: "text", text },
+        },
+      });
+    } else {
+      for (const view of linkedSessionMessages(
+        messageId,
+        child.sessionId,
+        child.parentSessionId,
+        text,
+      )) {
+        await this.publish(view);
+      }
+    }
   }
 
   async taskStarted(task: TaskStarted, deliver: Publish): Promise<void> {
@@ -998,8 +1065,45 @@ export class NativeSubagentRuntime {
    * about it: its text for a failure, and its reason for an unusual end.
    * The end of a child whose messages Claude Code holds until after it (see
    * {@link endWaitsForMessages}) is reported once they came.
+   *
+   * AIR's draft: a `completed` child that still has a live background task
+   * of its own, such as a background Bash it started, is not ended. Claude
+   * Code reports `completed` when such a child ends its turn, and runs it
+   * again under the same task id when that task ends, so the child keeps its
+   * session. Each of its states is terminal, so an end there would show a
+   * child that still runs as finished, and its next run as a new child. The
+   * RFD form reports the turn's end as the reusable `idle`.
    */
   async finishTask(
+    taskId: string,
+    status: unknown,
+    deliver: Publish,
+    toolUseId?: string | null,
+    end?: TaskEnd,
+  ): Promise<void> {
+    if (this.waitsOnOwnTask(taskId, status)) return;
+    await this.endTask(taskId, status, deliver, toolUseId, end);
+  }
+
+  /**
+   * AIR's draft: whether the `status` end of the child `taskId` is a pause
+   * while a background task that the child launched runs (see
+   * {@link finishTask}). Claude Code calls such an end "waiting on its own
+   * background work" and wakes the child when the task ends; the last end of
+   * the child comes with no live task of its own. Relies on Claude Code
+   * sending a task's `task_started` before the end of the child that
+   * launched it, as the child's tool call starts the task within its turn.
+   */
+  private waitsOnOwnTask(taskId: string, status: unknown): boolean {
+    if (this.form !== "air" || nativeSubagentState(status) !== "completed") return false;
+    for (const task of this.session.liveBackgroundTasks?.values() ?? []) {
+      if (task.parentTaskId === taskId && !task.endedPerLevel) return true;
+    }
+    return false;
+  }
+
+  /** Ends the task's work, as {@link finishTask} does without its pause check. */
+  private async endTask(
     taskId: string,
     status: unknown,
     deliver: Publish,
@@ -1094,15 +1198,19 @@ export class NativeSubagentRuntime {
    * did not end as far as the adapter knows, so each is `unknown`, as the
    * RFD requires when a child can no longer be observed, and loses its
    * `cancel` capability. A child that is idle keeps its state.
+   *
+   * `stopped`: the caller closed the query to stop the children, as a
+   * `session/rewind` does, so each is cancelled.
    */
   async finishAll(
     state: SubagentState,
     deliver: Publish,
-    { mayStillRun = false }: { mayStillRun?: boolean } = {},
+    { mayStillRun = false, stopped = false }: { mayStillRun?: boolean; stopped?: boolean } = {},
   ): Promise<void> {
     const errors: unknown[] = [];
+    if (stopped) state = "cancelled";
     const end: TaskEnd | undefined =
-      this.form !== "rfd"
+      this.form !== "rfd" || stopped
         ? undefined
         : mayStillRun
           ? { unobservable: true }
@@ -1116,7 +1224,7 @@ export class NativeSubagentRuntime {
     try {
       for (const taskId of [...this.children.keys()].reverse()) {
         try {
-          await this.finishTask(taskId, state, deliver, undefined, end);
+          await this.endTask(taskId, state, deliver, undefined, end);
         } catch (error) {
           errors.push(error);
         }
@@ -1630,12 +1738,12 @@ export class NativeSubagentRuntime {
   }
 
   /**
-   * The RFD form: an update of a SubagentHandback call of the announced
-   * `child`, which its report replaces: the child's message to its parent,
-   * see {@link linkedSessionMessages}. A failed call delivered nothing, so the
+   * An update of a SubagentHandback call of the announced `child`, which its
+   * report replaces. RFD also sends the parent an incoming session message.
+   * A failed call delivered nothing, so the
    * child is shown the call after all. `undefined` for any other update.
    */
-  private async routeRfdHandback(
+  private async routeHandback(
     notification: AcpSessionNotification,
     child: NativeSubagent,
   ): Promise<AcpSessionNotification | null | undefined> {
@@ -1658,15 +1766,12 @@ export class NativeSubagentRuntime {
     if (!isFinalToolCallStatus(update.status)) return null;
     this.handbacks.delete(update.toolCallId);
     if (update.status === "completed" && handback.message) {
-      for (const view of linkedSessionMessages(
-        update.toolCallId,
-        child.sessionId,
-        child.parentSessionId,
+      await this.publishHandback(
+        child,
+        handback.delegationId ?? update.toolCallId,
         handback.message,
-      )) {
-        await this.publish(view);
-      }
-      if (handback.delegationId) (child.handedBack ??= new Set()).add(handback.delegationId);
+        update.toolCallId,
+      );
       return null;
     }
     return unexposedControlFallback(handback.initial, notification, child.sessionId);
@@ -2240,6 +2345,15 @@ export function withSessionReference(
  * structured result.
  */
 export const HANDBACK_TOOL = "SubagentHandback";
+
+/** The report in an Agent result whose text only points to the hand-back message. */
+export function handbackReportText(result: unknown): string | undefined {
+  const report = result as
+    { status?: unknown; handbackReport?: { text?: unknown } } | null | undefined;
+  if (report?.status !== "completed") return undefined;
+  const text = report.handbackReport?.text;
+  return typeof text === "string" && text.trim() ? text : undefined;
+}
 
 /** The report of a SubagentHandback call, from its input. */
 export function handbackMessage(input: unknown): string | undefined {

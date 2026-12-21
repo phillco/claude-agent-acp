@@ -16,10 +16,12 @@ import type { AcpClient } from "./acp-client.js";
 import { clientSupportsSubagents } from "./acp-subagents.js";
 import { approvedPlan, planModeUpdate } from "./exit-plan.js";
 import type { Logger } from "./logger.js";
+import { isNarration } from "./narration.js";
 import { checklistPlanUpdate, todoWritePlanUpdate, type SubagentChecklists } from "./plans.js";
 import { ClientCapabilities as ToolCallClientCapabilities } from "./tool-calls/client-capabilities.js";
 import type { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
 import { AcpToolCallRenderer, type ToolUpdateMeta } from "./tool-calls/renderer.js";
+import { completedThinking, recordStreamedDelta, type StreamedBlock } from "./streamed-text.js";
 import { parseToolResultMeta } from "./tool-result-meta.js";
 import {
   applyTaskCreate,
@@ -373,7 +375,8 @@ export function toAcpNotifications(
         // signature-only thinking blocks whose text is empty.
         if (chunk.thinking) {
           update = {
-            sessionUpdate: "agent_thought_chunk",
+            // Narration is part of the reply, as in Claude Code's terminal UI.
+            sessionUpdate: isNarration(chunk) ? "agent_message_chunk" : "agent_thought_chunk",
             content: {
               type: "text",
               text: chunk.thinking,
@@ -485,7 +488,7 @@ export function toAcpNotifications(
         // Resolve the server tool through the normal result path without rendering
         // opaque ciphertext. Server tools have no later PostToolUse hook to await.
         const result = chunk.content;
-        unregisterHookCallback(chunk.tool_use_id);
+        if (registerHooks) unregisterHookCallback(chunk.tool_use_id);
         output.push(
           ...toAcpNotifications(
             [
@@ -522,7 +525,7 @@ export function toAcpNotifications(
       case "mcp_tool_result": {
         const wasEmitted = options?.emittedToolCalls?.has(chunk.tool_use_id) === true;
         options?.emittedToolCalls?.delete(chunk.tool_use_id);
-        completeHookCallback(chunk.tool_use_id);
+        if (registerHooks) completeHookCallback(chunk.tool_use_id);
         finishedToolCallId = chunk.tool_use_id;
         // Why this is_error result carries harness prose instead of tool
         // output (user-rejected / interrupted / …), when the SDK said so.
@@ -651,10 +654,7 @@ export function toAcpNotifications(
             output.push({ sessionId, update: outputUpdate });
           }
           // An approved plan of the main conversation becomes the session's
-          // markdown plan, after the tool call's result. An approval that
-          // clears the context ends the tool with an error result instead, and
-          // the restart into the fresh context publishes that plan (see
-          // ExitPlanCoordinator.restart).
+          // markdown plan, after the tool call's result.
           if (
             toolUse.name === "ExitPlanMode" &&
             options?.clientCapabilities?.plan &&
@@ -699,7 +699,12 @@ export function toAcpNotifications(
     if (update) {
       if (options?.parentToolUseId) stampParentToolUseId(update, options.parentToolUseId);
       applyMessageId(update, options?.messageId);
-      if (role === "assistant" && (chunk.type === "text" || chunk.type === "text_delta")) {
+      // Narration (see `isNarration`) goes out as reply text too.
+      if (
+        role === "assistant" &&
+        update.sessionUpdate === "agent_message_chunk" &&
+        update.content.type === "text"
+      ) {
         stampClaudeCodeMeta(update, {
           textBlockStart: options?.textBlockStart ?? !options?.continuedText?.has(chunk),
         });
@@ -745,13 +750,17 @@ export function streamEventToAcpNotifications(
     emittedToolCalls?: Set<string>;
     toolCallFields?: ToolCallFieldTracker;
     messageId?: string;
-    textBlockStart?: boolean;
     streamedToolInputs?: StreamedToolInputCache;
+    // The stream's record for unstreamedRemainder, updated in place. With it,
+    // a thinking block goes out whole when it ends (see completedThinking).
+    streamedBlocks?: StreamedBlock[];
   },
 ): SessionNotification[] {
   const event = message.event;
   const streamKey = message.parent_tool_use_id ?? "";
   const streamedToolInputs = options?.streamedToolInputs;
+  const streamedBlocks = options?.streamedBlocks;
+  const textBlockStart = streamedBlocks && recordStreamedDelta(streamedBlocks, event);
   const forwardedOptions = {
     clientCapabilities: options?.clientCapabilities,
     toolCallCapabilities: options?.toolCallCapabilities,
@@ -762,8 +771,21 @@ export function streamEventToAcpNotifications(
     emittedToolCalls: options?.emittedToolCalls,
     toolCallFields: options?.toolCallFields,
     messageId: options?.messageId,
-    textBlockStart: options?.textBlockStart,
+    textBlockStart,
   };
+  const thinking = streamedBlocks && completedThinking(streamedBlocks, event);
+  if (thinking) {
+    return toAcpNotifications(
+      [thinking],
+      "assistant",
+      sessionId,
+      toolUseCache,
+      client,
+      logger,
+      // Sent whole, so it starts its block, although the event that completes it opened none.
+      { ...forwardedOptions, textBlockStart: true },
+    );
+  }
   switch (event.type) {
     case "content_block_start": {
       const block = event.content_block;
@@ -833,6 +855,7 @@ export function streamEventToAcpNotifications(
         if (options?.toolCallFields && !options.toolCallFields.apply(update)) return [];
         return [{ sessionId, update }];
       }
+      if (streamedBlocks && event.delta.type === "thinking_delta") return [];
       return toAcpNotifications(
         [event.delta],
         "assistant",

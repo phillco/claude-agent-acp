@@ -556,7 +556,10 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
         queuedPromptCancel: true,
         rewindTurn: true,
       });
-      expect(initialize._meta).toEqual({ steering: { supported: true } });
+      expect(initialize._meta).toEqual({
+        sessionRead: { supported: true },
+        steering: { supported: true },
+      });
     });
 
     it("sends terminal-auth commands that rerun this adapter with --cli", () => {
@@ -608,6 +611,7 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
             goal: expect.objectContaining({ version: 1 }),
           },
         },
+        sessionRead: { supported: true, subagents: {}, filters: { subagents: {} } },
         steering: { supported: true },
       });
       const session = air("session-setup").find((record) => record.kind === "newSession")!

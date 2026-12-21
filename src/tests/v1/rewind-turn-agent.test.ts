@@ -203,9 +203,30 @@ describe("_session/rewind_turn on the agent", () => {
       alreadyClean: true,
     });
     expect(t.query.close).toHaveBeenCalled();
-    expect(replace).toHaveBeenCalledWith(SESSION, t.session, t.session.creationParams, {
-      kind: "resume",
+    // Without a point to resume at: the whole stored conversation.
+    expect(replace).toHaveBeenCalledWith(SESSION, t.session, t.session.creationParams, undefined);
+  });
+
+  it("holds a prompt sent meanwhile for the query that the rewind starts", async () => {
+    const t = setup();
+    const { promptUuid } = await runTurn(t, true);
+    const next = setup();
+    const replacing = Promise.withResolvers<void>();
+    const replace = vi.spyOn(t.agent as any, "replaceSessionQuery").mockImplementation(async () => {
+      await replacing.promise;
+      t.agent.sessions[SESSION] = next.session;
     });
+
+    const rewind = t.agent.rewindTurn({ sessionId: SESSION, promptUuid });
+    await vi.waitFor(() => expect(replace).toHaveBeenCalled());
+    const prompt = t.agent.prompt(text("edited"));
+    replacing.resolve();
+    await expect(rewind).resolves.toMatchObject({ rewound: true });
+
+    await vi.waitFor(() => expect(next.echoed).toHaveLength(1));
+    next.release();
+    await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
+    expect(t.echoed).toEqual([promptUuid]);
   });
 
   it("is routed for root sessions only, and advertised at initialize", async () => {

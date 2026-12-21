@@ -58,7 +58,12 @@ import {
   type WorkState,
 } from "./native-subagents.js";
 import { noticeUpdate } from "./session-notices.js";
-import type { SubagentHistory, SubagentRecord } from "./subagent-history.js";
+import {
+  subagentLaunchIds,
+  type SubagentHistory,
+  type SubagentRecord,
+} from "./subagent-history.js";
+import type { NestedLaunches, SubagentStatus, SubagentStatusEntry } from "./subagent-status.js";
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
 
@@ -100,15 +105,19 @@ export type SendMessageCall = {
   outgoingSent: boolean;
 };
 
-/** A SubagentHandback call: its report, whether its result failed, and whether the replay sent it. */
-type ReplayHandback = { message: string; failed: boolean; sent: boolean };
+/** A SubagentHandback call, its result, and whether the replay sent its report. */
+type ReplayHandback = {
+  message: string;
+  status: "pending" | "completed" | "failed";
+  sent: boolean;
+};
 
 /**
- * What both replays read from the transcripts before they send anything: the
+ * What the v1 and v2 replays read from the transcripts before they send anything: the
  * children that launches with metadata started, the launches without metadata
  * (left out), the SendMessage calls, and the SubagentHandback calls. It sends
- * nothing; `RfdSubagentReplay` (v1) and `src/v2/subagent-replay.ts` send the
- * replay from it.
+ * nothing. The v1 AIR replay, `RfdSubagentReplay`, and the v2 replay send
+ * their updates from it.
  */
 export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
   /** The children by the id of the tool use that launched each. */
@@ -118,7 +127,7 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
   /** Launches without metadata, which the replay leaves out. */
   readonly omitted = new Set<string>();
   /** The SubagentHandback calls, by tool use id. */
-  readonly handbacks = new Map<string, ReplayHandback>();
+  private readonly handbacks = new Map<string, ReplayHandback>();
   /** The agent that each TaskStop or SendMessage call names (see `targetAgentId`), by tool use id. */
   private readonly targets = new Map<string, string>();
 
@@ -156,7 +165,7 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
             this.registerLaunch(block.id, inputOf(block), ownerSessionId);
           } else if (block.name === HANDBACK_TOOL) {
             const message = handbackMessage(block.input);
-            if (message) this.handbacks.set(block.id, { message, failed: false, sent: false });
+            if (message) this.handbacks.set(block.id, { message, status: "pending", sent: false });
           } else if (block.name === "SendMessage") {
             const input = inputOf(block);
             if (typeof input.to === "string" && typeof input.message === "string") {
@@ -172,7 +181,7 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
           }
         } else if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
           const handback = this.handbacks.get(block.tool_use_id);
-          if (handback && block.is_error === true) handback.failed = true;
+          if (handback) handback.status = block.is_error === true ? "failed" : "completed";
           const child = this.children.get(block.tool_use_id);
           // A background launch answers at once; its result is not the end.
           if (child && !child.record.background) {
@@ -181,6 +190,43 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
         }
       }
     }
+  }
+
+  /**
+   * A status read: registers the launches that the child session `owner`
+   * made (see `SubagentStatus.launches`), with the states of their task
+   * notifications. Returns the children that they launched, in launch order.
+   */
+  scanLaunches(launches: NestedLaunches, owner: string): Child[] {
+    this.scan(launches.messages, owner);
+    for (const notification of launches.notifications) {
+      const child = this.byAgentId.get(notification.task_id);
+      if (child) child.notified = nativeSubagentState(notification.status) ?? child.notified;
+    }
+    return launches.messages
+      .flatMap((message) =>
+        subagentLaunchIds((message.message as { content?: unknown } | undefined)?.content),
+      )
+      .flatMap((launchId) => this.children.get(launchId) ?? []);
+  }
+
+  /**
+   * The report of a completed hand-back, once. `null` hides its other updates
+   * and unfinished calls. `undefined` leaves failed calls and other updates visible.
+   */
+  handbackUpdate(
+    update: AcpSessionNotification["update"],
+  ): { messageId: string; text: string } | null | undefined {
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+      return undefined;
+    }
+    const handback = this.handbacks.get(update.toolCallId);
+    if (!handback || handback.status === "failed") return undefined;
+    if (handback.status !== "completed" || update.status !== "completed" || handback.sent) {
+      return null;
+    }
+    handback.sent = true;
+    return { messageId: update.toolCallId, text: handback.message };
   }
 
   private registerLaunch(
@@ -294,6 +340,26 @@ export class RfdSubagentReplay {
     return this.rootCwd;
   }
 
+  /**
+   * A status read: announces `child` with the prompt of its launch, then the
+   * children that it launched, from `status` without its transcript.
+   */
+  async announceStatus(child: ReplayChild, status: SubagentStatus): Promise<void> {
+    await this.announce(child);
+    if (!child.promptSent && typeof child.input.prompt === "string") {
+      await this.sendPrompt(child, child.input.prompt);
+    }
+    const launches = status.launches(child.record.agentId, child.launchId);
+    for (const nested of this.transcript.scanLaunches(launches, child.sessionId)) {
+      if (!nested.announced) await this.announceStatus(nested, status);
+    }
+  }
+
+  /** The status of each announced child (see `SubagentStatus.transcriptEntries`). */
+  statusEntries(status: SubagentStatus, rootSessionId: string): SubagentStatusEntry[] {
+    return status.transcriptEntries(this.transcript.children.values(), rootSessionId);
+  }
+
   /** Takes the model of a replayed response of the child `owner` (see {@link trackResponseModel}). */
   responseModel(owner: ReplayChild, model: string | undefined): void {
     trackResponseModel(owner, model);
@@ -328,6 +394,22 @@ export class RfdSubagentReplay {
   }
 
   /**
+   * Starts the replay of `child`'s history. When its transcript does not
+   * start with the prompt (see {@link startsWithPrompt}), the prompt of the
+   * launch goes first, so that new records come after it on the child's
+   * stream and a cursor of that stream can continue.
+   */
+  async childReplaying(child: ReplayChild, messages: readonly SessionMessage[]): Promise<void> {
+    if (
+      !child.promptSent &&
+      typeof child.input.prompt === "string" &&
+      !startsWithPrompt(messages)
+    ) {
+      await this.sendPrompt(child, child.input.prompt);
+    }
+  }
+
+  /**
    * Ends the replay of `child`'s history. `messages` is its transcript: when
    * it is empty, the replay has only the child's association, and the prompt
    * comes from the launch call.
@@ -343,8 +425,8 @@ export class RfdSubagentReplay {
    * Takes a replayed update of a tool call, from the transcript of `owner`
    * when it is a child's. Returns whether the client is not shown it: an
    * update of the launch of a child that the replay shows, of a SendMessage
-   * call whose message the replay already delivered, or of a successful
-   * SubagentHandback call of `owner`. A foreground launch's completed result
+   * call whose message the replay already delivered, or of a pending or
+   * successful SubagentHandback call of `owner`. A foreground launch's completed result
    * goes out as the child's reply, a delivered SendMessage as the sender's
    * outgoing message, and a hand-back as the child's message to its parent.
    */
@@ -375,16 +457,15 @@ export class RfdSubagentReplay {
       }
       return true;
     }
-    const handback = owner ? this.transcript.handbacks.get(update.toolCallId) : undefined;
-    if (owner && handback && !handback.failed) {
-      if (!handback.sent) {
-        handback.sent = true;
+    const handback = owner ? this.transcript.handbackUpdate(update) : undefined;
+    if (owner && handback !== undefined) {
+      if (handback !== null) {
         owner.handedBack = true;
         for (const view of linkedSessionMessages(
           update.toolCallId,
           owner.sessionId,
           owner.parentSessionId,
-          handback.message,
+          handback.text,
         )) {
           await this.publish(view);
         }
@@ -417,11 +498,11 @@ export class RfdSubagentReplay {
   }
 
   /**
-   * Sends the end of every announced child (see `replayEndState`), and a notice when
-   * subagent history is missing.
+   * Sends the end of every announced child (see `replayEndState`) unless
+   * `endStates` is false, and a notice when subagent history is missing.
    */
-  async finish(supportsNotices: boolean, rootSessionId: string): Promise<void> {
-    for (const child of [...this.transcript.children.values()].reverse()) {
+  async finish(supportsNotices: boolean, rootSessionId: string, endStates = true): Promise<void> {
+    for (const child of endStates ? [...this.transcript.children.values()].reverse() : []) {
       if (!child.announced) continue;
       await this.publish({
         sessionId: child.parentSessionId,
@@ -616,6 +697,18 @@ export function replaySubagentTerminalState(
 }
 
 /**
+ * Whether the tool result `block` only tells that a background launch
+ * started. Claude Code answers such a launch at once with "Async agent
+ * launched", so the result is not the end of the child. Its task
+ * notification tells the end.
+ */
+export function isBackgroundLaunchResult(block: Record<string, unknown>): boolean {
+  return (
+    block.is_error !== true && /^\s*Async agent launched\b/.test(replayContentText(block.content))
+  );
+}
+
+/**
  * How `child`'s work ended: the state of its last task notification, else
  * `cancelled` for a child the user stopped, else the result of its foreground
  * launch, else `idle` with no stop reason.
@@ -671,6 +764,21 @@ export function isDirectory(dir: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a child's transcript `messages` starts with a user message with
+ * text, which the replay sends as the prompt. A transcript can start without
+ * it: the SDK can start a child's history after the prompt, such as after a
+ * `system` record that the next record names as its parent.
+ */
+export function startsWithPrompt(messages: readonly SessionMessage[]): boolean {
+  const [first] = messages;
+  return (
+    first?.type === "user" &&
+    !isDelivery(first) &&
+    textOf((first.message as { content?: unknown } | null)?.content).trim() !== ""
+  );
 }
 
 /** A message that a SendMessage call delivered to the child. */

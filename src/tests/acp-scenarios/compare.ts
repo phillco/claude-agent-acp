@@ -18,9 +18,14 @@
  *   `compaction_summary_chunk` text that went out before it.
  * - A subagent message or thought is not sent again in full when the chunks
  *   of the same message that went out before it hold the same text.
- * - An `available_commands_update` also lists the `mcp` command of the
- *   adapter (see {@link ADAPTER_COMMANDS}), when origin/main did not list
- *   `mcp`. The adapter replaces the text of `/mcp` for every client.
+ * - A thought goes out as one chunk when its thinking block ends, where
+ *   origin/main sent one chunk for each delta: only the signature at the end
+ *   of the block tells narration, which is part of the reply, from reasoning
+ *   (see {@link withJoinedThoughts}).
+ * - An `available_commands_update` also lists the `mcp` and `plugin`
+ *   commands of the adapter (see {@link ADAPTER_COMMANDS}), when origin/main
+ *   did not list them. The adapter replaces the text of `/mcp` for every
+ *   client, and serves `/plugin`, which Claude Code refuses in SDK mode.
  * - The `initialize` response does not advertise
  *   `agentCapabilities.sessionCapabilities.subagents`: the subagents RFD has
  *   only the client capability, and only AIR's draft keeps the agent one.
@@ -30,6 +35,9 @@
  * - The `initialize` response also advertises `agentCapabilities.auth.status`,
  *   which origin/main did not: the agent now answers `auth/status` and sends
  *   `auth/status_update`.
+ * - The `initialize` response also advertises `agentCapabilities.quota`,
+ *   which origin/main did not: the agent now answers `quota/status` and sends
+ *   `quota/status_update`.
  * - The `initialize` response also advertises
  *   `agentCapabilities.sessionCapabilities.status`, which origin/main did
  *   not: the agent now serves `session/status`.
@@ -40,6 +48,8 @@
  *   `agentCapabilities.sessionCapabilities.options`, which origin/main did
  *   not: the agent now serves `session/options` and takes `configOptions` on
  *   session setup requests.
+ * - The `initialize` response also advertises `_meta.sessionRead` for
+ *   `_session/read`.
  * - The `initialize` response also advertises
  *   `agentCapabilities.mcpCapabilities.acp`, which origin/main did not: the
  *   agent now takes MCP servers that the client serves over the ACP
@@ -77,7 +87,7 @@ export const AIR_ONLY_META_KEYS = new Set([
 export const AIR_ONLY_CLAUDE_CODE_KEYS = new Set(["title", "subagent", "skill", "skillPath"]);
 
 /** The names of the commands that the adapter adds to `available_commands_update`. */
-export const ADAPTER_COMMANDS = new Set(["mcp"]);
+export const ADAPTER_COMMANDS = new Set(["mcp", "plugin"]);
 
 /** The tool call fields that an update replaces as a whole. */
 const REPLACED_FIELDS = [
@@ -208,6 +218,26 @@ function withoutTextBlockStart(record: Recorded): Recorded {
   return { ...record, payload: { ...(record.payload as Json), update: chunk } } as Recorded;
 }
 
+/** `records` with each run of thought chunks of one message joined into one chunk. */
+function withJoinedThoughts(records: Recorded[]): Recorded[] {
+  const joined: Recorded[] = [];
+  let last: Json | undefined;
+  for (const record of structuredClone(records)) {
+    const update = updateOf(record);
+    if (
+      update?.sessionUpdate === "agent_thought_chunk" &&
+      last?.sessionUpdate === "agent_thought_chunk" &&
+      last.messageId === update.messageId
+    ) {
+      (last.content as { text: string }).text += (update.content as { text: string }).text;
+    } else {
+      joined.push(record);
+      last = update;
+    }
+  }
+  return joined;
+}
+
 /** Changes only a baseline tool call's title, not its name or raw input. */
 function withMcpToolTitle(record: Recorded): Recorded {
   if (record.kind !== "sessionUpdate" && record.kind !== "requestPermission") return record;
@@ -334,12 +364,33 @@ function withoutAgentCapability(record: Recorded, group: string, key: string): R
   } as Recorded;
 }
 
+/** `record` without `agentCapabilities.<key>`, when it is an `initialize` response. */
+function withoutTopLevelAgentCapability(record: Recorded, key: string): Recorded {
+  if (record.kind !== "initialize") return record;
+  const payload = record.payload as Json;
+  const agent = payload.agentCapabilities as Json | undefined;
+  if (!agent || !(key in agent)) return record;
+  return {
+    ...record,
+    payload: { ...payload, agentCapabilities: without(agent, key) },
+  } as Recorded;
+}
+
+/** Drops the new `_session/read` capability from an `initialize` response. */
+function withoutSessionReadCapability(record: Recorded): Recorded {
+  if (record.kind !== "initialize") return record;
+  const payload = record.payload as Json;
+  const meta = payload._meta as Json | undefined;
+  if (!meta || !("sessionRead" in meta)) return record;
+  return { ...record, payload: { ...payload, _meta: without(meta, "sessionRead") } };
+}
+
 /**
  * Returns the differences between the baseline and the current traffic that
  * the compatibility rule does not allow. An empty list means compatible.
  */
 export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): string[] {
-  const expected = baseline
+  const expected = withJoinedThoughts(baseline)
     .map((record) =>
       withoutSessionCapabilities(withoutAirOnlyKeys(record) as Recorded, ["subagents"]),
     )
@@ -350,22 +401,22 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
     });
   const current = withoutSandboxNetworkSettlements(
     traffic
+      .map(withoutSessionReadCapability)
       .map(withoutTextBlockStart)
+      .map((record) => withoutClaudeCodeCapability(record, "queuedPromptCancel"))
+      .map((record) => withoutClaudeCodeCapability(record, "rewindTurn"))
       .map((record) =>
-        withoutClaudeCodeCapability(
-          withoutClaudeCodeCapability(
+        withoutTopLevelAgentCapability(
+          withoutAgentCapability(
             withoutAgentCapability(
-              withoutAgentCapability(
-                withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
-                "auth",
-                "status",
-              ),
-              "mcpCapabilities",
-              "acp",
+              withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
+              "auth",
+              "status",
             ),
-            "queuedPromptCancel",
+            "mcpCapabilities",
+            "acp",
           ),
-          "rewindTurn",
+          "quota",
         ),
       ),
   );
