@@ -1072,6 +1072,10 @@ export class V2Session implements RequestTarget {
     }
   }
 
+  currentMode(): string {
+    return this.config.currentMode();
+  }
+
   prePlanMode(): string | undefined {
     return this.config.prePlanMode();
   }

@@ -61,6 +61,7 @@ import {
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
+import { denyingSafetyChecks } from "../permissions/safety-checks.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
@@ -1521,7 +1522,13 @@ class V2Agent implements AgentHandle, SessionConnection {
       mcpServers,
       permissionMode: mode,
       allowDangerouslySkipPermissions: allowBypass,
-      canUseTool: denyingStoppedWork(session, session.elicitations.canUseTool(canUseTool(session))),
+      canUseTool: denyingStoppedWork(
+        session,
+        denyingSafetyChecks(
+          () => session.currentMode(),
+          session.elicitations.canUseTool(canUseTool(session)),
+        ),
+      ),
       // MCP elicitations and the refusal fallback, for the modes the client
       // renders. Without forms, AskUserQuestion is disallowed (below).
       ...elicitationOptions,

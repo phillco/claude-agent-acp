@@ -300,6 +300,7 @@ import {
 } from "../resumed-session.js";
 import { SessionTiming } from "../session-timing.js";
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
+import { denyingSafetyChecks } from "../permissions/safety-checks.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
 import {
@@ -11457,7 +11458,10 @@ export class ClaudeAcpAgent {
       },
       allowDangerouslySkipPermissions: allowBypass,
       permissionMode: initialPermissionMode,
-      canUseTool: this.canUseTool(sessionId),
+      canUseTool: denyingSafetyChecks(
+        () => this.sessions[sessionId]?.modes.currentModeId,
+        this.canUseTool(sessionId),
+      ),
       // Forward MCP elicitation requests onto ACP elicitation. Only attached
       // when the client advertised support, so non-supporting clients keep the
       // SDK's default (auto-decline) behavior. (AskUserQuestion is handled in

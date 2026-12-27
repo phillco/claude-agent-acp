@@ -88,6 +88,13 @@ client gets v1. v2 is not frozen yet, and this surface changes with it.
 for v2 is negotiated down to v1. With `v2`, the adapter rejects the `initialize` of a v1 client.
 `auto`, the default, serves both.
 
+### Safety checks
+
+Claude Code runs some safety checks even in `bypassPermissions` mode, such as on a command it cannot
+parse. By default, in `bypassPermissions` and `auto` mode, the adapter denies the calls these checks
+stop and tells the model why, so an unattended session keeps going. Your own `ask` rules still prompt.
+Set `CLAUDE_AGENT_ACP_DENY_SAFETY_CHECKS=0` to send these requests to the client instead.
+
 On v2 the adapter serves the session baseline (`session/new`, `session/list`, `session/resume`
 with replay, which `replay_complete` ends, `session/close`, `session/prompt`, `session/cancel`), `session/delete`,
 `session/fork`, `session/status`, `session/options` (with initial `configOptions` on `session/new`,
