@@ -1,4 +1,9 @@
+import { existsSync } from "node:fs";
 import { defineConfig } from "vitest/config";
+
+// An optional, untracked file for one machine's setup, such as running the suite elsewhere.
+const localSetup = new URL("./vitest.local.mjs", import.meta.url);
+if (existsSync(localSetup)) await import(localSetup.href);
 
 // Runs that exercise the real Claude CLI opt in with these variables.
 const usesRealCli =
