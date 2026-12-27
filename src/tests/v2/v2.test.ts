@@ -431,6 +431,7 @@ function textDelta(id: string, text: string) {
         type: "message_start",
         message: {
           id,
+          model: "claude-opus-5-6",
           role: "assistant",
           content: [],
           usage: { input_tokens: 0, output_tokens: 0 },
@@ -1469,7 +1470,18 @@ describe("ACP v2 core", () => {
   });
 
   it.each([
-    ["a decodeTiming client", { _meta: { claudeCode: { decodeTiming: true } } }, [20]],
+    [
+      "a decodeTiming client",
+      { _meta: { claudeCode: { decodeTiming: true } } },
+      [
+        {
+          outputTokens: 20,
+          durationMs: expect.any(Number),
+          messageId: "msg_1",
+          model: "claude-opus-5-6",
+        },
+      ],
+    ],
     ["no other client", {}, []],
   ])("reports a finished message's output tokens to %s", async (_, capabilities, expected) => {
     const client = v2Client();
@@ -1498,10 +1510,8 @@ describe("ACP v2 core", () => {
     });
 
     const decodes = client.sessionUpdates.flatMap((update) => {
-      const meta = update._meta as { "_claude/decode"?: { outputTokens: number } } | undefined;
-      return update.sessionUpdate === "usage_update" && meta?.["_claude/decode"]
-        ? [meta["_claude/decode"].outputTokens]
-        : [];
+      const decode = (update._meta as Record<string, unknown> | undefined)?.["_claude/decode"];
+      return update.sessionUpdate === "usage_update" && decode ? [decode] : [];
     });
     expect(decodes).toEqual(expected);
   });

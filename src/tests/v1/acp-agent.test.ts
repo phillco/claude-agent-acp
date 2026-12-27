@@ -17698,13 +17698,17 @@ describe("usage_update computation", () => {
     const buffered = { input_tokens: 1200, output_tokens: 20 };
     const usage = { input_tokens: 1000, output_tokens: 1 };
     injectSession(agent, [
-      createStreamEvent("message_start", { model: "claude-opus-5-6", usage }),
+      createStreamEvent("message_start", { id: "msg_1", model: "claude-opus-5-6", usage }),
       createStreamEvent("message_delta", { delta: {}, usage: { output_tokens: 200 } }),
       createStreamEvent("message_delta", {
         delta: { stop_reason: "tool_use" },
         usage: { output_tokens: 500 },
       }),
-      createStreamEvent("message_start", { model: "claude-opus-5-6", usage: buffered }),
+      createStreamEvent("message_start", {
+        id: "msg_2",
+        model: "claude-haiku-5-5",
+        usage: buffered,
+      }),
       createStreamEvent("message_delta", {
         delta: { stop_reason: "end_turn" },
         usage: { output_tokens: 20 },
@@ -17719,12 +17723,18 @@ describe("usage_update computation", () => {
       .filter((u: any) => u.update?.sessionUpdate === "usage_update")
       .map((u: any) => u.update._meta?.["_claude/decode"]);
     expect(decodes.filter(Boolean)).toEqual([
-      expect.objectContaining({
+      {
         outputTokens: 500,
         durationMs: expect.any(Number),
+        messageId: "msg_1",
         model: "claude-opus-5-6",
-      }),
-      expect.objectContaining({ outputTokens: 20, durationMs: expect.any(Number) }),
+      },
+      {
+        outputTokens: 20,
+        durationMs: expect.any(Number),
+        messageId: "msg_2",
+        model: "claude-haiku-5-5",
+      },
     ]);
   });
 
