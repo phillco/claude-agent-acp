@@ -41,6 +41,7 @@ import { startsWithRemoteControl } from "../remote-control.js";
 import { AnnouncedChildren, restrictedChild } from "../acp-subagents.js";
 import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
+import { clientSupportsDecodeTiming } from "../decode-timing.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { forkSession } from "../fork-session.js";
 import {
@@ -317,6 +318,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   autonomousTurns = false;
   /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
   promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
+  decodeTiming = false;
   /** Whether the client declared `session.rewind`, read at `initialize`. */
   rewind = false;
 
@@ -544,6 +546,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       meta: this.air.client,
       update: clientTakesPromptSuggestions(request.capabilities?.session),
     };
+    this.decodeTiming = clientSupportsDecodeTiming(request.capabilities);
     this.rewind = request.capabilities?.session?.rewind != null;
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());

@@ -35,6 +35,7 @@ import {
   providerCacheKeyFor,
   readContextWindow,
 } from "../context-window.js";
+import { DecodeTimer } from "../decode-timing.js";
 import { IdleCompaction } from "../idle-compaction.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
 import { PromptSuggestions, type PromptSuggestionForms } from "../prompt-suggestions.js";
@@ -68,6 +69,8 @@ export interface ReportsHost {
   readonly logger: Logger;
   /** The forms of the predicted follow-up prompt that the client takes (see `prompt-suggestions.ts`). */
   readonly promptSuggestions: PromptSuggestionForms;
+  /** Whether the client asked for each message's stream time (see `decode-timing.ts`). */
+  readonly decodeTiming: boolean;
   /** Sends v1-shaped updates of the session, in the order of the calls. */
   emit(notifications: AcpSessionNotification[]): void;
   /**
@@ -126,6 +129,7 @@ export class SessionReports {
   private lastUsage: UsageSnapshot | null = null;
   private lastTotal: number | null = null;
   private lastModel: string | null = null;
+  private readonly decodeTimer: DecodeTimer | undefined;
   /** A `rate_limit_event` that came before the turn had usage to report it with. */
   private pendingRateLimit: unknown = null;
   /** The last result's `usage_update` carried `_claude/origin`, so the client holds it. */
@@ -150,6 +154,7 @@ export class SessionReports {
 
   constructor(private readonly host: ReportsHost) {
     this.suggestions = PromptSuggestions.forClient(host.promptSuggestions);
+    this.decodeTimer = host.decodeTiming ? new DecodeTimer() : undefined;
     this.titles = new SessionTitles(
       {
         client: { sessionUpdate: async (notification) => host.emit([notification]) },
@@ -387,6 +392,7 @@ export class SessionReports {
     if (compactionBlock) {
       void this.compaction.heartbeat(message.uuid, compactionBlock.content ?? undefined);
     }
+    const decodeMeta = this.decodeTimer?.observe(event);
     if (event.type === "message_start") {
       this.lastUsage = snapshotFromUsage(event.message.usage);
       const model = event.message.model;
@@ -410,10 +416,15 @@ export class SessionReports {
       return;
     }
     const used = totalTokens(this.lastUsage);
-    if (used === this.lastTotal) return;
+    if (used === this.lastTotal && !decodeMeta) return;
     this.lastTotal = used;
     this.contextUsed = used;
-    this.sendUsage({ sessionUpdate: "usage_update", used, size: this.contextWindow });
+    this.sendUsage({
+      sessionUpdate: "usage_update",
+      used,
+      size: this.contextWindow,
+      ...(decodeMeta && { _meta: decodeMeta }),
+    });
   }
 
   /**

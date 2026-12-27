@@ -17694,6 +17694,8 @@ describe("usage_update computation", () => {
   it("reports a finished message's output tokens and stream time to a decodeTiming client", async () => {
     const { agent, updates } = createMockAgentWithCapture();
     agent.clientCapabilities = { _meta: { claudeCode: { decodeTiming: true } } };
+    // A buffered message's start can already carry the final total.
+    const buffered = { input_tokens: 1200, output_tokens: 20 };
     const usage = { input_tokens: 1000, output_tokens: 1 };
     injectSession(agent, [
       createStreamEvent("message_start", { model: "claude-opus-5-6", usage }),
@@ -17701,6 +17703,11 @@ describe("usage_update computation", () => {
       createStreamEvent("message_delta", {
         delta: { stop_reason: "tool_use" },
         usage: { output_tokens: 500 },
+      }),
+      createStreamEvent("message_start", { model: "claude-opus-5-6", usage: buffered }),
+      createStreamEvent("message_delta", {
+        delta: { stop_reason: "end_turn" },
+        usage: { output_tokens: 20 },
       }),
       createResultMessageWithModel({ modelUsage: {} }),
       { type: "system", subtype: "session_state_changed", state: "idle" },
@@ -17713,6 +17720,7 @@ describe("usage_update computation", () => {
       .map((u: any) => u.update._meta?.["_claude/decode"]);
     expect(decodes.filter(Boolean)).toEqual([
       { outputTokens: 500, durationMs: expect.any(Number) },
+      { outputTokens: 20, durationMs: expect.any(Number) },
     ]);
   });
 

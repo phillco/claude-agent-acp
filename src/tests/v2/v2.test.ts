@@ -1468,6 +1468,44 @@ describe("ACP v2 core", () => {
     expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? byDefault);
   });
 
+  it.each([
+    ["a decodeTiming client", { _meta: { claudeCode: { decodeTiming: true } } }, [20]],
+    ["no other client", {}, []],
+  ])("reports a finished message's output tokens to %s", async (_, capabilities, expected) => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent, capabilities);
+      const answer = agent.request(v2.methods.agent.session.prompt, {
+        sessionId: response.sessionId,
+        prompt: PROMPT,
+      });
+      claude.send(echo(await claude.prompt(0)));
+      await answer;
+      for (const event of textDelta("msg_1", "Hello")) claude.send(event);
+      claude.send({
+        type: "stream_event",
+        event: {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: { output_tokens: 20 },
+        },
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+      });
+      claude.send(result({ result: "Hello" }));
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+    });
+
+    const decodes = client.sessionUpdates.flatMap((update) => {
+      const meta = update._meta as { "_claude/decode"?: { outputTokens: number } } | undefined;
+      return update.sessionUpdate === "usage_update" && meta?.["_claude/decode"]
+        ? [meta["_claude/decode"].outputTokens]
+        : [];
+    });
+    expect(decodes).toEqual(expected);
+  });
+
   it("answers a prompt when Claude Code starts it, and reports the work until the turn's result", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {

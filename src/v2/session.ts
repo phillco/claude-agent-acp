@@ -133,6 +133,8 @@ export interface SessionConnection {
   readonly elicitation: ElicitationSupport;
   /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
   readonly promptSuggestions: PromptSuggestionForms;
+  /** Whether the client asked for each message's stream time (see `decode-timing.ts`). */
+  readonly decodeTiming: boolean;
   /** Whether the client declared `session.rewind`: its cursors then carry `rewind`. */
   readonly rewind: boolean;
   createElicitation(
@@ -350,6 +352,7 @@ export class V2Session implements RequestTarget {
       sessionId,
       logger: connection.logger,
       promptSuggestions: connection.promptSuggestions,
+      decodeTiming: connection.decodeTiming,
       emit: (notifications) => this.output.emitV1(notifications),
       isBusy: () => this.foreground || this.pending.size > 0 || this.requests.size > 0,
       compact: () => this.compact(),

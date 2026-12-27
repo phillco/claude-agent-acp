@@ -513,6 +513,7 @@ import {
   providerCacheKeyFor,
   readContextWindow,
 } from "../context-window.js";
+import { clientSupportsDecodeTiming, DecodeTimer } from "../decode-timing.js";
 import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import {
   STARTUP_FAILURE_RESULTS_ENV,
@@ -1625,12 +1626,6 @@ const SUBAGENT_TRANSCRIPT_CAPABILITY = "subagent-transcript";
 
 function supportsSubagentTranscript(capabilities?: ClientCapabilities | null): boolean {
   return capabilities?._meta?.[SUBAGENT_TRANSCRIPT_CAPABILITY] === true;
-}
-
-/** `_meta.claudeCode.decodeTiming: true` from a client that wants each message's stream time. */
-function supportsDecodeTiming(capabilities?: ClientCapabilities | null): boolean {
-  const claudeCode = capabilities?._meta?.claudeCode as { decodeTiming?: unknown } | undefined;
-  return claudeCode?.decodeTiming === true;
 }
 
 /**
@@ -3987,8 +3982,9 @@ export class ClaudeAcpAgent {
     let lastAssistantTotalUsage: number | null = null;
     let lastAssistantUsage: UsageSnapshot | null = null;
     let lastAssistantModel: string | null = null;
-    // When the top-level message streaming now started.
-    let messageStartedAt: number | null = null;
+    const decodeTimer = clientSupportsDecodeTiming(this.clientCapabilities)
+      ? new DecodeTimer()
+      : undefined;
     // A rate_limit_event that came before the turn had any usage to report.
     let pendingRateLimit: unknown = null;
     // The turn's latest rate_limit_event info, for its failure (see `turnErrorData`).
@@ -7264,11 +7260,8 @@ export class ClaudeAcpAgent {
               message.parent_tool_use_id === null &&
               (message.event.type === "message_start" || message.event.type === "message_delta")
             ) {
-              // The finished message's output tokens, thinking and tool input included, and how
-              // long they streamed: a client can't count either from the chunks it gets.
-              let decode: { outputTokens: number; durationMs: number } | undefined;
+              const decodeMeta = decodeTimer?.observe(message.event);
               if (message.event.type === "message_start") {
-                messageStartedAt = performance.now();
                 lastAssistantUsage = snapshotFromUsage(message.event.message.usage);
                 const model = message.event.message.model;
                 if (model && model !== "<synthetic>") {
@@ -7298,21 +7291,10 @@ export class ClaudeAcpAgent {
                   cache_creation_input_tokens:
                     usage.cache_creation_input_tokens ?? prev.cache_creation_input_tokens,
                 };
-                if (
-                  messageStartedAt !== null &&
-                  message.event.delta?.stop_reason &&
-                  supportsDecodeTiming(this.clientCapabilities)
-                ) {
-                  decode = {
-                    outputTokens: usage.output_tokens,
-                    durationMs: Math.round(performance.now() - messageStartedAt),
-                  };
-                  messageStartedAt = null;
-                }
               }
 
               const nextUsage = totalTokens(lastAssistantUsage);
-              if (nextUsage !== lastAssistantTotalUsage) {
+              if (nextUsage !== lastAssistantTotalUsage || decodeMeta) {
                 lastAssistantTotalUsage = nextUsage;
                 session.contextUsedTokens = nextUsage;
                 await sendUpdate({
@@ -7321,7 +7303,7 @@ export class ClaudeAcpAgent {
                     sessionUpdate: "usage_update",
                     used: nextUsage,
                     size: session.contextWindowSize,
-                    ...(decode && { _meta: { "_claude/decode": decode } }),
+                    ...(decodeMeta && { _meta: decodeMeta }),
                   }),
                 });
               }
