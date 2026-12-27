@@ -17719,8 +17719,12 @@ describe("usage_update computation", () => {
       .filter((u: any) => u.update?.sessionUpdate === "usage_update")
       .map((u: any) => u.update._meta?.["_claude/decode"]);
     expect(decodes.filter(Boolean)).toEqual([
-      { outputTokens: 500, durationMs: expect.any(Number) },
-      { outputTokens: 20, durationMs: expect.any(Number) },
+      expect.objectContaining({
+        outputTokens: 500,
+        durationMs: expect.any(Number),
+        model: "claude-opus-5-6",
+      }),
+      expect.objectContaining({ outputTokens: 20, durationMs: expect.any(Number) }),
     ]);
   });
 
