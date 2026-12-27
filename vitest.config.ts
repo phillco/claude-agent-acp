@@ -8,7 +8,14 @@ const usesRealCli =
 // initialize and prompt. Pointing it at a CLI that exits at once keeps
 // tests off the machine's real CLI and Claude config, and stops a run
 // from outliving its test (it wrote into temp config dirs being deleted).
-const env: Record<string, string> = usesRealCli ? {} : { CLAUDE_CODE_EXECUTABLE: "/usr/bin/false" };
+// The system directories come first in PATH so that `ps`, `sleep` and `git` are
+// found at once: each earlier directory without the command costs a failed exec.
+const env: Record<string, string> = usesRealCli
+  ? {}
+  : {
+      CLAUDE_CODE_EXECUTABLE: "/usr/bin/false",
+      PATH: `/usr/bin:/bin:${process.env.PATH ?? ""}`,
+    };
 
 export default defineConfig({
   resolve: {
@@ -22,11 +29,11 @@ export default defineConfig({
     environment: "node",
     // setup-no-network applies to real-CLI runs too: the gateway listing runs in
     // the test process, and tests point `providers/set` at fake URLs like
-    // gateway.example.com. setup-isolated-config does not: a real-CLI run keeps
-    // the machine's config, where the CLI reads its login.
+    // gateway.example.com. The others do not: a real-CLI run needs the CLI, and
+    // keeps the machine's config, where the CLI reads its login.
     setupFiles: [
       "src/tests/setup-no-network.ts",
-      ...(usesRealCli ? [] : ["src/tests/setup-isolated-config.ts"]),
+      ...(usesRealCli ? [] : ["src/tests/setup-isolated-config.ts", "src/tests/setup-fake-cli.ts"]),
     ],
     env,
     include: [
