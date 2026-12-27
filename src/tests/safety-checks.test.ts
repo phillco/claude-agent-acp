@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CanUseTool } from "@anthropic-ai/claude-agent-sdk";
 import { DENY_SAFETY_CHECKS_ENV, denyingSafetyChecks } from "../permissions/safety-checks.js";
 
@@ -16,6 +16,7 @@ async function ask(mode: string | undefined, fields: Record<string, unknown>) {
 }
 
 describe("denyingSafetyChecks", () => {
+  beforeEach(() => vi.stubEnv(DENY_SAFETY_CHECKS_ENV, undefined));
   afterEach(() => vi.unstubAllEnvs());
 
   const check = { decisionReasonType: "safetyCheck", decisionReason: REASON };
