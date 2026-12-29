@@ -16,12 +16,9 @@
  *   `server: tool` where origin/main used the programmatic name as its title.
  * - A `compaction_update` leaves out a summary whose text is the same as the
  *   `compaction_summary_chunk` text that went out before it.
+ * - Assistant text chunks include `_meta.claudeCode.textBlockStart`.
  * - A subagent message or thought is not sent again in full when the chunks
  *   of the same message that went out before it hold the same text.
- * - A thought goes out as one chunk when its thinking block ends, where
- *   origin/main sent one chunk for each delta: only the signature at the end
- *   of the block tells narration, which is part of the reply, from reasoning
- *   (see {@link withJoinedThoughts}).
  * - An `available_commands_update` also lists the `mcp` and `plugin`
  *   commands of the adapter (see {@link ADAPTER_COMMANDS}), when origin/main
  *   did not list them. The adapter replaces the text of `/mcp` for every
@@ -61,6 +58,8 @@
  * - The `initialize` response also advertises
  *   `agentCapabilities._meta.claudeCode.rewindTurn`, which origin/main did
  *   not: the agent now serves `_session/rewind_turn`.
+ * - The `usage_update` of a result also has `cumulativeUsage`, which
+ *   origin/main did not send.
  * - A SandboxNetworkAccess tool call is settled by a `tool_call_update` with
  *   only its final `status` once its permission request is answered. The
  *   callback runs nothing, so origin/main never settled the call (see
@@ -218,24 +217,12 @@ function withoutTextBlockStart(record: Recorded): Recorded {
   return { ...record, payload: { ...(record.payload as Json), update: chunk } } as Recorded;
 }
 
-/** `records` with each run of thought chunks of one message joined into one chunk. */
-function withJoinedThoughts(records: Recorded[]): Recorded[] {
-  const joined: Recorded[] = [];
-  let last: Json | undefined;
-  for (const record of structuredClone(records)) {
-    const update = updateOf(record);
-    if (
-      update?.sessionUpdate === "agent_thought_chunk" &&
-      last?.sessionUpdate === "agent_thought_chunk" &&
-      last.messageId === update.messageId
-    ) {
-      (last.content as { text: string }).text += (update.content as { text: string }).text;
-    } else {
-      joined.push(record);
-      last = update;
-    }
-  }
-  return joined;
+/** `record` without the `cumulativeUsage` of a `usage_update`. */
+function withoutCumulativeUsage(record: Recorded): Recorded {
+  const update = updateOf(record);
+  if (!update || !("cumulativeUsage" in update)) return record;
+  const payload = record.payload as Json;
+  return { ...record, payload: { ...payload, update: without(update, "cumulativeUsage") } };
 }
 
 /** Changes only a baseline tool call's title, not its name or raw input. */
@@ -390,7 +377,7 @@ function withoutSessionReadCapability(record: Recorded): Recorded {
  * the compatibility rule does not allow. An empty list means compatible.
  */
 export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): string[] {
-  const expected = withJoinedThoughts(baseline)
+  const expected = baseline
     .map((record) =>
       withoutSessionCapabilities(withoutAirOnlyKeys(record) as Recorded, ["subagents"]),
     )
@@ -405,6 +392,7 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       .map(withoutTextBlockStart)
       .map((record) => withoutClaudeCodeCapability(record, "queuedPromptCancel"))
       .map((record) => withoutClaudeCodeCapability(record, "rewindTurn"))
+      .map(withoutCumulativeUsage)
       .map((record) =>
         withoutTopLevelAgentCapability(
           withoutAgentCapability(

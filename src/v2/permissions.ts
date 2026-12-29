@@ -10,6 +10,7 @@ import type { RequestPermissionResponse, ToolCallUpdate } from "@agentclientprot
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { CanUseTool, PermissionMode, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { previewPatchContent } from "../diff.js";
+import { safetyCheckDenial } from "../permissions/safety-checks.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
 import {
@@ -33,6 +34,8 @@ export interface PermissionHost {
    * `permissionToolCallMeta`).
    */
   readonly airClient: boolean;
+  /** The session's permission mode. */
+  currentMode(): string;
   /** The ids of the modes that the session offers. */
   availableModes(): string[];
   /**
@@ -56,41 +59,13 @@ export interface PermissionHost {
   requestShows(target: RequestTarget, toolName: string, toolCallId: string): void;
   /** The subject's tool call, with the `_meta` that the client holds of it. */
   toolCallSubject<T extends ToolCallUpdate>(sessionId: string, toolCall: T): T;
-  /**
-   * Whether the tool use is of work that a cancel stopped before the client
-   * saw it (see `StoppedWork`): it is denied without a request (see
-   * {@link denyingStoppedWork}).
-   */
-  dropsToolUse(
-    toolUseId: string,
-    agentId: string | undefined,
-    signal: AbortSignal,
-  ): Promise<boolean>;
-}
-
-/**
- * Denies the tool uses of work that a cancel stopped before the client saw it
- * (see `StoppedWork`), without a request, before `inner` asks the client
- * anything: a permission request, or AskUserQuestion's questions. The client
- * was told that this work never ran.
- */
-export function denyingStoppedWork(
-  host: Pick<PermissionHost, "dropsToolUse">,
-  inner: CanUseTool,
-): CanUseTool {
-  return async (toolName, toolInput, options) => {
-    if (await host.dropsToolUse(options.toolUseID, options.agentID, options.signal)) {
-      return { behavior: "deny", message: "The user cancelled this prompt." };
-    }
-    return inner(toolName, toolInput, options);
-  };
 }
 
 export function canUseTool(host: PermissionHost): CanUseTool {
-  return async (
-    toolName,
-    toolInput,
-    {
+  return async (toolName, toolInput, askOptions) => {
+    const denial = safetyCheckDenial(host.currentMode(), toolName, askOptions);
+    if (denial) return denial;
+    const {
       signal,
       suggestions,
       toolUseID,
@@ -104,8 +79,7 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       suppressAlwaysAllowRule,
       agentID,
       mcpServer,
-    },
-  ) => {
+    } = askOptions;
     // No persistent "always allow" when the user's own ask rule forced the
     // prompt, or when Claude Code says the rule it would write grants more
     // than this ask.

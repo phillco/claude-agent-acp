@@ -4,6 +4,7 @@ import {
   applyAvailableModelsAllowlist,
   buildModelConfigOption,
   getAvailableModels,
+  modelRows,
 } from "../session-model.js";
 import { cliSettingsReport } from "./helpers.js";
 
@@ -155,6 +156,36 @@ describe("versioned model display names", () => {
       "model-presentation-test",
     );
     expect(state.availableModels.map((model) => model.name)).toEqual(["Opus (1M context)", "Opus"]);
+  });
+
+  it("describes the default row by the versioned name of the model it runs", () => {
+    // The rows of Claude Code 2.1.355 for an API key.
+    const models: ModelInfo[] = [
+      {
+        value: "default",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Default (recommended)",
+        description: "Use the default model (currently Opus 5.6) · $4/$20 per Mtok",
+      },
+      {
+        value: "opus",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Opus",
+        description: "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok",
+      },
+    ];
+    expect(
+      buildModelConfigOption(
+        { availableModels: modelRows(models), currentModelId: "default" },
+        models,
+        false,
+      ),
+    ).toMatchObject({
+      options: [
+        { value: "default", name: "Default (recommended)", description: "Opus 5.6" },
+        { value: "opus", name: "Opus 5.6" },
+      ],
+    });
   });
 
   it("distinguishes allowlisted aliases and pins that inherit the same SDK label", async () => {
@@ -350,6 +381,7 @@ describe("the current model under Claude Code's settings report", () => {
   const currentModel = async (
     cliSettings: Parameters<typeof getAvailableModels>[9],
     resumedModel?: string,
+    clientModel?: string,
   ) => {
     const setModel = vi.fn();
     const state = await getAvailableModels(
@@ -364,6 +396,7 @@ describe("the current model under Claude Code's settings report", () => {
       resumedModel,
       false,
       cliSettings,
+      clientModel,
     );
     return { current: state.currentModelId, setModel };
   };
@@ -397,12 +430,26 @@ describe("the current model under Claude Code's settings report", () => {
     expect(setModel).not.toHaveBeenCalled();
   });
 
-  it("keeps a resumed session on its transcript's model over the reported one", async () => {
+  it("keeps the client's model for a resumed session over ANTHROPIC_MODEL", async () => {
+    const { current, setModel } = await currentModel(
+      cliSettingsReport({
+        user: { env: { ANTHROPIC_MODEL: "fable" } },
+        model: "claude-sonnet-5-5",
+      }),
+      "claude-opus-5-5",
+      "sonnet",
+    );
+    expect(current).toBe("sonnet");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("shows the model that the CLI reports for a resumed session over its transcript's", async () => {
+    // A managed `deniedModels` bars Opus.
     const { current, setModel } = await currentModel(
       cliSettingsReport({ model: "claude-fable-5-2" }),
       "claude-opus-5-5",
     );
-    expect(current).toBe("default");
+    expect(current).toBe("fable");
     expect(setModel).not.toHaveBeenCalled();
   });
 
@@ -424,22 +471,33 @@ describe("the current model under Claude Code's settings report", () => {
       sets: [],
     },
     {
-      // The pin and the transcript name the same model on two context lanes. The
-      // session stays on the transcript's lane, and shows the model's listed row.
+      // The pin and the transcript name the same model on two context lanes.
       session: "a resumed session on the 1M lane of the pin's model",
       pin: "claude-sonnet-4-6",
       runs: "claude-sonnet-4-6[1m]",
       resumedModel: "claude-sonnet-4-6[1m]",
       current: "claude-sonnet-4-6",
-      sets: [],
+      sets: [["claude-sonnet-4-6"]],
     },
-  ])("sets no pinned model for $session", async (scenario) => {
+  ])("sets an ANTHROPIC_MODEL pin only where needed for $session", async (scenario) => {
     const { current, setModel } = await currentModel(
-      cliSettingsReport({ policy: { model: scenario.pin }, model: scenario.runs }),
+      cliSettingsReport({
+        user: { env: { ANTHROPIC_MODEL: scenario.pin } },
+        model: scenario.runs,
+      }),
       scenario.resumedModel,
     );
     expect(current).toBe(scenario.current);
     expect(setModel.mock.calls).toEqual(scenario.sets);
+  });
+
+  it("keeps a resumed session on its 1M lane over settings.model on another lane", async () => {
+    const { current, setModel } = await currentModel(
+      cliSettingsReport({ policy: { model: "claude-sonnet-4-6" }, model: "claude-sonnet-4-6[1m]" }),
+      "claude-sonnet-4-6[1m]",
+    );
+    expect(current).toBe("claude-sonnet-4-6");
+    expect(setModel).not.toHaveBeenCalled();
   });
 
   it("uses ANTHROPIC_MODEL from settings.env over settings.model when process.env is unset", async () => {

@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   RequestError,
   type CompleteElicitationNotification,
@@ -61,7 +62,6 @@ import {
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
-import { denyingSafetyChecks } from "../permissions/safety-checks.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
@@ -134,7 +134,7 @@ import { subagentHooks } from "./child-config.js";
 import { modelSwitchHook, SessionConfig } from "./config.js";
 import { v2ElicitationRequest } from "./elicitation.js";
 import { fileChangePreviewHook } from "./file-preview.js";
-import { canUseTool, denyingStoppedWork } from "./permissions.js";
+import { canUseTool } from "./permissions.js";
 import { PromptKeys } from "./prompt-keys.js";
 import { ReplayHolds } from "./replay-hold.js";
 import { reportHooks } from "./reports.js";
@@ -280,14 +280,11 @@ class V2Agent implements AgentHandle, SessionConnection {
    * its start, so a second start never replaces a running query.
    */
   private readonly starting = new Map<string, Promise<V2Session>>();
-  /**
-   * The `session/resume` handlers that run, by session id. A close waits for
-   * them, so a resume's replay, snapshot and response go out before the close
-   * response, and nothing of the session after it.
-   */
-  private readonly resuming = new Map<string, Set<Promise<unknown>>>();
+  /** A close or the next resume waits until the previous resume releases its live updates. */
+  private readonly resuming = new Map<string, Promise<void>>();
+  /** A query started by the first resume is not active until the resume succeeds. */
+  private readonly attaching = new Set<string>();
   private readonly sessionReads = new SessionReads();
-  /** What the resumes that replay hold back until their `replay_complete` (see `replay-hold.ts`). */
   private readonly replays = new ReplayHolds();
   /**
    * The `idempotencyKey`s of each session's prompts, from the session's
@@ -398,9 +395,9 @@ class V2Agent implements AgentHandle, SessionConnection {
   send(notification: v2.UpdateSessionNotification): void {
     // Before the client can name the child that a `subagent_update` announces.
     this.children.sending(notification);
-    const send = () => {
-      // When the update goes out, after a replay that holds it: an MCP request
-      // names no child session whose `subagent_update` still waits.
+    const send = (deliver = true) => {
+      if (!deliver) return;
+      // An MCP request can name a child only after the client receives its announcement.
       this.mcp.sending(notification);
       this.ctx.notify(v2.methods.client.session.update, notification).catch((error) => {
         this.logger.error(`Failed to send a ${notification.update.sessionUpdate} update:`, error);
@@ -423,35 +420,26 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.sessionIndex.onOwnSessionChanged(sessionId);
   }
 
-  /**
-   * The session whose replay holds what the session `sessionId` sends now
-   * (see `replay-hold.ts`): itself, or the root session of a subagent's
-   * session.
-   */
+  /** A replay also holds traffic from its children, even while the root is still opening. */
   private heldBy(sessionId: string): string | undefined {
-    if (!this.replays.any) return undefined;
-    if (this.replays.holds(sessionId)) return sessionId;
-    const root = this.ownerOfChild(sessionId)?.sessionId;
-    return root !== undefined && this.replays.holds(root) ? root : undefined;
+    const root = this.children.rootOf(sessionId) ?? sessionId;
+    return this.replays.holds(root) ? root : undefined;
   }
 
-  /**
-   * Sends a request of the session `sessionId` to the client, after the
-   * `replay_complete` of a replay that holds it (see {@link heldBy}). A
-   * request that `signal` withdrew while it waited is not sent, and rejects.
-   */
+  /** Wait for replay to finish before sending a request. Reject it if withdrawn while waiting. */
   private afterReplay<T>(
     sessionId: string | undefined,
     signal: AbortSignal,
     send: () => Promise<T>,
   ): Promise<T> {
-    const held = sessionId === undefined ? undefined : this.heldBy(sessionId);
-    if (sessionId === undefined || held === undefined) return send();
+    if (sessionId === undefined) return send();
+    const held = this.heldBy(sessionId);
+    if (held === undefined) return send();
     return new Promise((resolve, reject) =>
       this.replays.defer(
         held,
-        () => {
-          if (signal.aborted) reject(new Error("The request was withdrawn"));
+        (deliver) => {
+          if (!deliver || signal.aborted) reject(new Error("The request was withdrawn"));
           else send().then(resolve, reject);
         },
         sessionId,
@@ -711,34 +699,39 @@ class V2Agent implements AgentHandle, SessionConnection {
   }
 
   /**
-   * Resumes a stored session, or attaches to a live one. With `replayFrom:
-   * { type: "start" }` the stored history replays first, and
-   * `replay_complete` ends it, also when the history is empty. Either way,
-   * the state snapshot goes out after any replay and before the response.
-   * The request's `configOptions` are set before the replay, on an active
-   * session too.
+   * Resumes a stored or active session. Applies `configOptions` before any
+   * replay and sends the current state before the success response.
    *
-   * From the request to `replay_complete`, the session and its subagent
-   * sessions send only the replay. What they send besides, such as the
-   * output of work that goes on in an active session, goes out after
-   * `replay_complete` (see `replay-hold.ts`). A resume that fails sends no
-   * `replay_complete`, and then what the session held.
+   * Replayed updates carry no request ID, so resumes of the same session
+   * run in order. {@link ReplayHolds} keeps live updates out of the replay.
    */
   resumeSession(params: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
     const { sessionId } = params;
-    const run = this.sessionReads.transition(sessionId, "open", () => this.resume(params));
-    let runs = this.resuming.get(sessionId);
-    if (!runs) this.resuming.set(sessionId, (runs = new Set()));
-    runs.add(run);
-    const settled = () => {
-      runs.delete(run);
-      if (runs.size === 0 && this.resuming.get(sessionId) === runs) this.resuming.delete(sessionId);
+    if (this.restarts.isClosing(sessionId)) {
+      return Promise.reject(
+        RequestError.invalidRequest(
+          { sessionId },
+          "The session is closing. Try again after it closes.",
+        ),
+      );
+    }
+    const previous = this.resuming.get(sessionId);
+    const run = this.sessionReads.transition(sessionId, "open", async () => {
+      if (previous) await previous;
+      return this.resume(params);
+    });
+    const settled = run.then(
+      () => {},
+      () => this.replays.releaseAfterError(sessionId),
+    );
+    this.resuming.set(sessionId, settled);
+    const forget = () => {
+      if (this.resuming.get(sessionId) === settled) this.resuming.delete(sessionId);
     };
-    run.then(settled, settled);
+    settled.then(forget, forget);
     return run;
   }
 
-  /** The handler of {@link resumeSession}. */
   private async resume(params: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
     const { sessionId, replayFrom } = params;
     if (replayFrom != null && replayFrom.type !== "start") {
@@ -749,27 +742,43 @@ class V2Agent implements AgentHandle, SessionConnection {
     }
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, "resume");
     const initial = initialConfigRequests(sessionId, params.configOptions);
-    // No await before it: nothing of the session goes out between the request and the hold.
-    const release = replayFrom != null ? this.replays.begin(sessionId) : undefined;
+    const session = this.sessions.get(sessionId);
+    const previousOptions = initial.length > 0 ? session?.config.options() : undefined;
+    if (!session && !this.stopped.has(sessionId)) this.attaching.add(sessionId);
+    // Hold updates before the first await so none can overtake the replay.
+    if (replayFrom != null) this.replays.begin(sessionId);
     try {
-      return await this.resumeHeld(params, initial, release);
+      return await this.restoreSession(params, initial);
+    } catch (error) {
+      if (this.attaching.has(sessionId)) {
+        try {
+          await this.finishClose(sessionId);
+        } finally {
+          this.replays.finish(sessionId, "discard");
+        }
+      } else {
+        // The error response cannot carry options that already took effect.
+        const options = previousOptions && this.sessions.get(sessionId)?.config.options();
+        if (options && !isDeepStrictEqual(previousOptions, options)) {
+          this.send({
+            sessionId,
+            update: { sessionUpdate: "config_option_update", configOptions: options },
+          });
+        }
+        this.restarts.setupAnswered(sessionId);
+      }
+      throw error;
     } finally {
-      // A resume that failed before its `replay_complete`.
-      release?.();
+      this.attaching.delete(sessionId);
     }
   }
 
-  /**
-   * {@link resume}, once the request is valid. `release` ends the hold of a
-   * resume that replays.
-   */
-  private async resumeHeld(
+  private async restoreSession(
     params: v2.ResumeSessionRequest,
     initial: v2.SetSessionConfigOptionRequest[],
-    release: (() => void) | undefined,
   ): Promise<v2.ResumeSessionResponse> {
     const { sessionId, replayFrom } = params;
-    // The replay: the messages before each compaction too, unless reading them fails.
+    // Include messages from before compaction when the transcript still has them.
     const acrossCompactions = (chain: Promise<SessionMessage[]>, cwd: string) => {
       // The rewind cut comes first: the dropped turns get no replay and no cursor.
       const messages = chain.then(async (read) =>
@@ -780,22 +789,17 @@ class V2Agent implements AgentHandle, SessionConnection {
           cwd,
         ),
       );
-      // A resume that fails before the replay leaves them unawaited.
-      chain.catch(() => {});
+      // Setup can fail before the caller awaits the transcript.
       messages.catch(() => {});
       return messages;
     };
     await this.restarts.settled(sessionId);
-    // A concurrent resume of this session started its query: this one then
-    // attaches to the session that it started.
-    await this.startSettled(sessionId);
+    if (this.starting.has(sessionId)) await this.startSettled(sessionId);
     let session = this.sessions.get(sessionId);
     let replayed: Promise<SessionMessage[]> | undefined;
     if (session) {
-      // Read first, so the history ends as close to the request as it can.
-      // The session's work goes on, and what it sends from the request on
-      // follows `replay_complete`: an update that the history had too would
-      // reach the client twice.
+      // Read before changing the session so history overlaps as little as
+      // possible with the live updates queued for this replay.
       if (replayFrom != null) {
         replayed = acrossCompactions(
           getSessionMessages(sessionId, { dir: session.cwd }),
@@ -815,7 +819,7 @@ class V2Agent implements AgentHandle, SessionConnection {
             "Workspace roots cannot change while work or input requests remain. Resume with the current roots, or try again after work ends.",
           );
         }
-        await this.restarts.rootsChanged(sessionId, params);
+        await this.restarts.rootsChanged(sessionId, session, params);
         session = this.sessions.get(sessionId);
         if (
           !session ||
@@ -861,7 +865,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       const messages = await replayed;
       subagents = await session.tasks.loadReplay(messages);
       this.replay(session, messages, subagents);
-      release?.();
+      this.replays.finish(sessionId, "send");
       // A notice is not history, so it follows `replay_complete`.
       subagents?.reportMissingHistory();
       // A `subagent_update` after its parent's `replay_complete` is current,
@@ -948,7 +952,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    * It waits for no resume, restart or close, and changes nothing.
    */
   async sessionStatus({ sessionId }: v2.SessionStatusRequest): Promise<v2.SessionStatusResponse> {
-    const session = this.sessions.get(sessionId);
+    const session = this.activeSession(sessionId);
     if (session) return { status: "open", state: session.statusState() };
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, "ask the status of");
     return savedSessionStatus(sessionId);
@@ -1028,6 +1032,11 @@ class V2Agent implements AgentHandle, SessionConnection {
     // A resume that runs answers first: the close ends what it started, and
     // its updates go out before the close response.
     await this.setupSettled(sessionId);
+    return this.finishClose(sessionId);
+  }
+
+  /** A failed first resume uses the same cleanup as close, without waiting for itself. */
+  private async finishClose(sessionId: string): Promise<v2.CloseSessionResponse> {
     this.stopped.delete(sessionId);
     // A closed session is no longer active here: only its stored messages keep their keys.
     this.promptKeys.delete(sessionId);
@@ -1095,13 +1104,17 @@ class V2Agent implements AgentHandle, SessionConnection {
     return { configOptions };
   }
 
+  private activeSession(sessionId: string): V2Session | undefined {
+    return this.attaching.has(sessionId) ? undefined : this.sessions.get(sessionId);
+  }
+
   /**
    * The active session `sessionId`, for a request that `method` names. A
    * subagent's session takes no such request: the client can only watch it
    * and cancel its run.
    */
   session(sessionId: string, method: string): V2Session {
-    const session = this.sessions.get(sessionId);
+    const session = this.activeSession(sessionId);
     if (session) return session;
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, method);
     throw this.inactive(sessionId);
@@ -1117,6 +1130,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   }
 
   async cancel(sessionId: string): Promise<void> {
+    if (this.attaching.has(sessionId)) return;
     this.restarts.cancelled(sessionId);
     const session = this.sessions.get(sessionId);
     if (session) return session.cancel();
@@ -1128,7 +1142,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     sessionId: string,
     target: { terminalId: string } | { toolCallId: string },
   ): Promise<Record<string, never>> {
-    const root = this.sessions.get(sessionId) ?? this.ownerOfChild(sessionId);
+    const root = this.activeSession(sessionId) ?? this.ownerOfChild(sessionId);
     // A subagent's session is known to the client also when its root's query
     // ended: it lists nothing then.
     if (!root && !this.children.has(sessionId)) throw this.inactive(sessionId);
@@ -1152,7 +1166,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    */
   private ownerOfChild(sessionId: string): V2Session | undefined {
     const root = this.children.rootOf(sessionId);
-    return root === undefined ? undefined : this.sessions.get(root);
+    return root === undefined ? undefined : this.activeSession(root);
   }
 
   async dispose(): Promise<void> {
@@ -1213,14 +1227,9 @@ class V2Agent implements AgentHandle, SessionConnection {
     };
   }
 
-  /**
-   * Resolves once the resumes of `sessionId` that run now, and every start of
-   * it, settled, whether they succeeded or not. A resume that comes later is
-   * not waited for.
-   */
+  /** Waits for resumes already queued for this session and for its query to start. */
   private async setupSettled(sessionId: string): Promise<void> {
-    const resumes = [...(this.resuming.get(sessionId) ?? [])];
-    await Promise.all(resumes.map((resume) => resume.catch(() => {})));
+    await this.resuming.get(sessionId);
     await this.startSettled(sessionId);
   }
 
@@ -1268,7 +1277,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     return start;
   }
 
-  /** The query start of {@link startSession}: {@link openQuery}, then the session is active. */
+  /** Starts and registers the query. A first resume still needs to finish before the client can use it. */
   private async launchSession(
     sessionId: string,
     params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
@@ -1296,15 +1305,9 @@ class V2Agent implements AgentHandle, SessionConnection {
     });
     let keys = this.promptKeys.get(sessionId);
     if (!keys) {
-      const { cwd } = opened.request;
-      keys = new PromptKeys(
-        sessionId,
-        () => storedPromptIds(sessionId, cwd, this.logger),
-        this.logger,
-      );
+      keys = new PromptKeys(sessionId);
       this.promptKeys.set(sessionId, keys);
     }
-    keys.queryStarted(resume !== undefined);
     session.start(q, config, opened.mcpServers, keys, {
       resumed: resume !== undefined,
       mcpServersRefused: opened.mcpServersRefused,
@@ -1418,7 +1421,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         : history
           ? {
               ...(await readResumedTail(resume, this.logger, false)),
-              model: await history.then(resumedModelFromTranscript, () => undefined),
+              model: resumedModelFromTranscript(await history),
             }
           : await readResumedTail(resume, this.logger);
     // Read before the settings watchers open: only a failed query start disposes them.
@@ -1522,13 +1525,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       mcpServers,
       permissionMode: mode,
       allowDangerouslySkipPermissions: allowBypass,
-      canUseTool: denyingStoppedWork(
-        session,
-        denyingSafetyChecks(
-          () => session.currentMode(),
-          session.elicitations.canUseTool(canUseTool(session)),
-        ),
-      ),
+      canUseTool: session.elicitations.canUseTool(canUseTool(session)),
       // MCP elicitations and the refusal fallback, for the modes the client
       // renders. Without forms, AskUserQuestion is disallowed (below).
       ...elicitationOptions,
@@ -1564,9 +1561,7 @@ class V2Agent implements AgentHandle, SessionConnection {
           subagent.PostToolUse,
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
           {
-            hooks: [
-              createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
-            ],
+            hooks: [createPostToolUseHook({ onEnterPlanMode: () => session.modeChanged("plan") })],
           },
         ],
         PostModelSwitch: [
@@ -1672,6 +1667,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         this.logger,
         querySettings,
         cliSettings,
+        options.model,
       );
     } catch (error) {
       // Claude Code refused a fresh session's model pin.
@@ -1702,7 +1698,7 @@ class V2Agent implements AgentHandle, SessionConnection {
           recommendedValue: this.air.recommendedValue,
           airClient: this.air.client,
           narrowsModels: routing.narrowsModels,
-          modelSelection: { settings, configured, resumedModel: resumed?.model },
+          modelSelection: { settings, configured, resumedModel: models.aliasedModel },
         },
         (notification) => session.output.emitV1([notification]),
         this.logger,
@@ -1763,22 +1759,6 @@ async function validatedSetup(
     }
   }
   return request;
-}
-
-/**
- * The uuids of the user messages in the stored history of the session
- * `sessionId`, as a replay reads it: the messages before each compaction too.
- */
-async function storedPromptIds(sessionId: string, cwd: string, logger: Logger): Promise<string[]> {
-  const messages = await readHistoryAcrossCompactions(
-    sessionId,
-    await cutAtRewindPoint(sessionId, await getSessionMessages(sessionId, { dir: cwd }), logger),
-    logger,
-    cwd,
-  );
-  return messages.flatMap((message) =>
-    message.type === "user" && message.uuid ? [message.uuid] : [],
-  );
 }
 
 /** A request of the active `session` names its `cwd`, as `session/resume` must. */

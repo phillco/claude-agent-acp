@@ -11,6 +11,7 @@ import {
   getAvailableModels,
   matchResumedModel,
   modelEntryFor,
+  modelToAlias,
 } from "../session-model.js";
 import { effortFlagSettings, settingsEffortForModel } from "../session-effort.js";
 
@@ -401,6 +402,22 @@ describe("aliasResumedModelRow", () => {
     ["the row is not a family model", [row("claude-gpt-9")], "claude-gpt-9"],
   ])("keeps every value when %s", (_case, models, resumedModel) => {
     expect(aliasResumedModelRow(models, resumedModel)).toEqual(models);
+  });
+});
+
+describe("modelToAlias", () => {
+  const id = "claude-fable-5-2";
+
+  it.each([
+    { pin: "the client", settings: {}, clientModel: id },
+    { pin: "ANTHROPIC_MODEL", settings: { env: { ANTHROPIC_MODEL: id }, model: "opus" } },
+    { pin: "settings.model", settings: { model: id } },
+  ])("names no model when $pin pins the resumed one", ({ settings, clientModel }) => {
+    expect(modelToAlias(id, settings, clientModel)).toBeUndefined();
+  });
+
+  it("names the resumed model when the pin that applies is another one", () => {
+    expect(modelToAlias(id, { model: id }, "opus")).toBe(id);
   });
 });
 

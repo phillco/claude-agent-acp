@@ -1,13 +1,14 @@
-import type { CanUseTool } from "@anthropic-ai/claude-agent-sdk";
+import type { CanUseTool, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
+import { bypassRemovalDenial } from "./bypass-removal-denial.js";
 
-/** Set to `0` to ask the client about safety checks instead of denying them. */
+/** Set to `0` to ask about other checks. Bypass still denies dangerous removals. */
 export const DENY_SAFETY_CHECKS_ENV = "CLAUDE_AGENT_ACP_DENY_SAFETY_CHECKS";
 
 /** The modes a user picks so that Claude works without asking them. */
 const UNATTENDED_MODES: ReadonlySet<string> = new Set(["bypassPermissions", "auto"]);
 
-/** The options of `canUseTool` that the SDK passes but does not declare (0.3.354). */
-type UndeclaredOptions = { decisionReasonType?: string; autoModeUnchecked?: boolean };
+/** The SDK passes the reason type but does not declare it (0.3.358). */
+type SafetyAsk = Parameters<CanUseTool>[2] & { decisionReasonType?: string };
 
 /**
  * Whether one of Claude Code's own safety checks forced the request, such as a
@@ -18,8 +19,8 @@ type UndeclaredOptions = { decisionReasonType?: string; autoModeUnchecked?: bool
  * A compound command can report `subcommandResults` instead of `safetyCheck`.
  * It has a `decisionReason` only when a safety check is nested in it.
  */
-function isSafetyCheck(options: Parameters<CanUseTool>[2]): boolean {
-  const { decisionReasonType, autoModeUnchecked } = options as UndeclaredOptions;
+function isSafetyCheck(options: SafetyAsk): boolean {
+  const { decisionReasonType, autoModeUnchecked } = options;
   if (options.matchedAskRule !== undefined || autoModeUnchecked) return false;
   return (
     decisionReasonType === "safetyCheck" ||
@@ -27,32 +28,31 @@ function isSafetyCheck(options: Parameters<CanUseTool>[2]): boolean {
   );
 }
 
-/**
- * In bypassPermissions and auto mode, denies a call that a safety check stopped
- * instead of passing it to `inner`, which asks the client. Claude Code runs
- * these checks even in bypassPermissions, and an unanswered request blocks the
- * session. The denial tells the model why, so it can continue another way.
- */
-export function denyingSafetyChecks(currentMode: () => string | undefined, inner: CanUseTool) {
-  const denyChecks: CanUseTool = async (toolName, toolInput, options) => {
-    if (
-      process.env[DENY_SAFETY_CHECKS_ENV] === "0" ||
-      !UNATTENDED_MODES.has(currentMode() ?? "") ||
-      !isSafetyCheck(options)
-    ) {
-      return inner(toolName, toolInput, options);
-    }
-    const reason = options.decisionReason ? ` Its reason: ${options.decisionReason}` : "";
-    return {
-      behavior: "deny",
-      message:
-        `A Claude Code safety check stopped this ${toolName} call, so it was denied automatically, ` +
-        `without asking the user.${reason}\n\n` +
-        "Continue the task another way: for example, split the command into simpler ones, or avoid " +
-        "shell-specific syntax. Don't disguise the same action to get past the check. If the task " +
-        "needs exactly this action, tell the user what to run and why.",
-      toolUseID: options.toolUseID,
-    };
+/** Prefer the specific removal guidance even when general denials are disabled. */
+export function safetyCheckDenial(
+  mode: string,
+  toolName: string,
+  options: Parameters<CanUseTool>[2],
+): PermissionResult | undefined {
+  const removal = bypassRemovalDenial(mode, options);
+  if (removal) return removal;
+  if (
+    options.signal.aborted ||
+    process.env[DENY_SAFETY_CHECKS_ENV] === "0" ||
+    !UNATTENDED_MODES.has(mode) ||
+    !isSafetyCheck(options)
+  ) {
+    return undefined;
+  }
+  const reason = options.decisionReason ? ` Its reason: ${options.decisionReason}` : "";
+  return {
+    behavior: "deny",
+    message:
+      `A Claude Code safety check stopped this ${toolName} call, so it was denied automatically, ` +
+      `without asking the user.${reason}\n\n` +
+      "Continue the task another way: for example, split the command into simpler ones, or avoid " +
+      "shell-specific syntax. Don't disguise the same action to get past the check. If the task " +
+      "needs exactly this action, tell the user what to run and why.",
+    toolUseID: options.toolUseID,
   };
-  return denyChecks;
 }

@@ -1471,8 +1471,10 @@ describe("Bash terminal output", () => {
 
       const hookUpdates: any[] = [];
       const mockClientWithUpdate = {
-        sessionUpdate: async (notification: any) => {
+        // Never resolves: the hook must not wait for the client to read the update.
+        sessionUpdate: (notification: any) => {
           hookUpdates.push(notification);
+          return new Promise(() => {});
         },
       } as unknown as AcpClient;
 
@@ -3791,6 +3793,54 @@ describe("Agent/Task tool_result rendering from tool_use_result", () => {
 
     expect(update.content).toEqual([
       { type: "content", content: { type: "text", text: PARTIAL_LABEL } },
+    ]);
+  });
+
+  const TOOLS_USED = "<tools-used-before-summary>Bash, Read</tools-used-before-summary>";
+
+  it.each([
+    [
+      "drops the tools-used line above the frame",
+      `  ${TOOLS_USED}\n  \n${HANDBACK_HEADER}\n  The report.${TRAILER}`,
+      "The report.",
+    ],
+    [
+      "drops the tools-used line below the maxTurns note",
+      `  ${PARTIAL_NOTE}\n  \n  ${TOOLS_USED}\n  \n${HANDBACK_HEADER}\n  The report.${TRAILER}`,
+      `${PARTIAL_LABEL}\n\nThe report.`,
+    ],
+    [
+      // CLI 2.1.327 has the two notes in this order.
+      "drops the tools-used line above a maxTurns note without a report",
+      `  ${TOOLS_USED}\n  \n  ${PARTIAL_NOTE}\n  ${TRAILER}`,
+      PARTIAL_LABEL,
+    ],
+    [
+      "keeps a tools-used line that the report quotes",
+      `${HANDBACK_HEADER}\n  ${TOOLS_USED}\n  \n  The report.${TRAILER}`,
+      `${TOOLS_USED}\n\nThe report.`,
+    ],
+  ])("%s", (_, content, text) => {
+    const result = { type: "tool_result" as const, tool_use_id: "toolu_agent", content };
+
+    expect(toolUpdateFromToolResult(result, agentToolUse, false).content).toEqual([
+      { type: "content", content: { type: "text", text } },
+    ]);
+  });
+
+  it("drops the tools-used block that CLI 2.1.327 puts first in the structured lane", () => {
+    const update = toolUpdateFromToolResult(rawResult, agentToolUse, false, {
+      ...structured,
+      content: [
+        { type: "text", text: `${TOOLS_USED}\n` },
+        { type: "text", text: `${PARTIAL_NOTE}\n` },
+        { type: "text", text: "The partial report." },
+      ],
+    });
+
+    expect(update.content).toEqual([
+      { type: "content", content: { type: "text", text: PARTIAL_LABEL } },
+      { type: "content", content: { type: "text", text: "The partial report." } },
     ]);
   });
 

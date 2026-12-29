@@ -21,7 +21,7 @@ import { checklistPlanUpdate, todoWritePlanUpdate, type SubagentChecklists } fro
 import { ClientCapabilities as ToolCallClientCapabilities } from "./tool-calls/client-capabilities.js";
 import type { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
 import { AcpToolCallRenderer, type ToolUpdateMeta } from "./tool-calls/renderer.js";
-import { completedThinking, recordStreamedDelta, type StreamedBlock } from "./streamed-text.js";
+import { recordStreamedDelta, releasedDelta, type StreamedBlock } from "./streamed-text.js";
 import { parseToolResultMeta } from "./tool-result-meta.js";
 import {
   applyTaskCreate,
@@ -241,7 +241,7 @@ function toolCallRenderer(options?: {
  * Only handles text, image, and thinking chunks for now.
  */
 export function toAcpNotifications(
-  content: string | ContentBlockParam[] | BetaContentBlock[] | BetaRawContentBlockDelta[],
+  content: string | (ContentBlockParam | BetaContentBlock | BetaRawContentBlockDelta)[],
   role: "assistant" | "user",
   sessionId: string,
   toolUseCache: ToolUseCache,
@@ -299,6 +299,13 @@ export function toAcpNotifications(
     cancelled?: boolean;
     // True when the content comes from the history of a loaded session.
     replay?: boolean;
+    // Whether the command of the Bash call `toolCallId` still runs in the
+    // background. Its terminal then stays open after its result.
+    commandRuns?: (toolCallId: string) => boolean | undefined;
+    // The output files of the background tasks that ended, by tool call id. In
+    // a replay, the history names them (see `taskOutputFiles`). A live task can
+    // end before the result of the call that started it.
+    outputFiles?: ReadonlyMap<string, string>;
   },
 ): SessionNotification[] {
   const taskState = options?.taskState ?? new Map();
@@ -373,13 +380,17 @@ export function toAcpNotifications(
       case "thinking_delta": {
         // Recent models default `thinking.display` to "omitted", which streams
         // signature-only thinking blocks whose text is empty.
-        if (chunk.thinking) {
+        const narration = isNarration(chunk);
+        // A thinking block ends with "\n\n", a text block doesn't. In the reply,
+        // a client would show it as extra space before the next tool call.
+        const text = narration ? chunk.thinking.trimEnd() : chunk.thinking;
+        if (text) {
           update = {
             // Narration is part of the reply, as in Claude Code's terminal UI.
-            sessionUpdate: isNarration(chunk) ? "agent_message_chunk" : "agent_thought_chunk",
+            sessionUpdate: narration ? "agent_message_chunk" : "agent_thought_chunk",
             content: {
               type: "text",
-              text: chunk.thinking,
+              text,
             },
           };
         }
@@ -440,7 +451,13 @@ export function toAcpNotifications(
                   ) {
                     return;
                   }
-                  await client.sessionUpdate({ sessionId, update });
+                  // Not awaited: a client that stopped reading must not hold the
+                  // hook (see `createPostToolUseHook`).
+                  client
+                    .sessionUpdate({ sessionId, update })
+                    .catch((error) =>
+                      logger.error(`Session ${sessionId}: failed to send a tool update:`, error),
+                    );
                 },
                 onRelease: () => options?.toolCallFields?.finishHook(hookToolCallId),
               },
@@ -645,6 +662,8 @@ export function toAcpNotifications(
               structured: toolUseResult,
               nonExecution,
               cancelled: options?.cancelled,
+              running: options?.commandRuns?.(chunk.tool_use_id),
+              outputFilePath: options?.outputFiles?.get(chunk.tool_use_id),
             })
             .reverse();
           for (const outputUpdate of rest.reverse()) {
@@ -752,7 +771,7 @@ export function streamEventToAcpNotifications(
     messageId?: string;
     streamedToolInputs?: StreamedToolInputCache;
     // The stream's record for unstreamedRemainder, updated in place. With it,
-    // a thinking block goes out whole when it ends (see completedThinking).
+    // a thinking block is held while it can be narration (see releasedDelta).
     streamedBlocks?: StreamedBlock[];
   },
 ): SessionNotification[] {
@@ -773,23 +792,10 @@ export function streamEventToAcpNotifications(
     messageId: options?.messageId,
     textBlockStart,
   };
-  const thinking = streamedBlocks && completedThinking(streamedBlocks, event);
-  if (thinking) {
-    return toAcpNotifications(
-      [thinking],
-      "assistant",
-      sessionId,
-      toolUseCache,
-      client,
-      logger,
-      // Sent whole, so it starts its block, although the event that completes it opened none.
-      { ...forwardedOptions, textBlockStart: true },
-    );
-  }
   switch (event.type) {
     case "content_block_start": {
       const block = event.content_block;
-      // Held like its deltas: `completedThinking` sends the block whole.
+      // The opening text is held with the deltas until `releasedDelta` lets it out.
       if (streamedBlocks && block.type === "thinking") return [];
       if (
         streamedToolInputs &&
@@ -821,8 +827,13 @@ export function streamEventToAcpNotifications(
         inputComplete: false,
       });
     }
+    case "content_block_stop":
     case "content_block_delta": {
-      if (event.delta.type === "input_json_delta") {
+      if (event.type === "content_block_stop") {
+        const inputsForMessage = streamedToolInputs?.get(streamKey);
+        inputsForMessage?.delete(event.index);
+        if (inputsForMessage?.size === 0) streamedToolInputs?.delete(streamKey);
+      } else if (event.delta.type === "input_json_delta") {
         const streamedInput = streamedToolInputs?.get(streamKey)?.get(event.index);
         if (!streamedInput) return [];
 
@@ -857,15 +868,22 @@ export function streamEventToAcpNotifications(
         if (options?.toolCallFields && !options.toolCallFields.apply(update)) return [];
         return [{ sessionId, update }];
       }
-      if (streamedBlocks && event.delta.type === "thinking_delta") return [];
+      const delta = streamedBlocks
+        ? releasedDelta(streamedBlocks, event)
+        : event.type === "content_block_delta"
+          ? event.delta
+          : undefined;
+      if (!delta) return [];
       return toAcpNotifications(
-        [event.delta],
+        [delta],
         "assistant",
         sessionId,
         toolUseCache,
         client,
         logger,
-        forwardedOptions,
+        delta.type === "thinking"
+          ? { ...forwardedOptions, textBlockStart: true }
+          : forwardedOptions,
       );
     }
     // No content. `ping` is a Messages-API keep-alive event that the SDK's
@@ -882,13 +900,6 @@ export function streamEventToAcpNotifications(
     case "message_stop":
       streamedToolInputs?.delete(streamKey);
       return [];
-    case "content_block_stop": {
-      const inputsForMessage = streamedToolInputs?.get(streamKey);
-      inputsForMessage?.delete(event.index);
-      if (inputsForMessage?.size === 0) streamedToolInputs?.delete(streamKey);
-      return [];
-    }
-
     default:
       unreachable(event, logger);
       return [];
