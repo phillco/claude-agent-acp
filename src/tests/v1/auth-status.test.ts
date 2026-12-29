@@ -165,6 +165,38 @@ function fromCliStatus(stdout: string, apiKeyHelper?: string) {
 }
 
 describe("auth status mappers", () => {
+  it.each(["  ", null, 123])("ignores an invalid CLI login expiry %j", (loginExpiresAt) => {
+    expect(parseCliAuthStatus(JSON.stringify({ loggedIn: true, loginExpiresAt }))).toEqual({
+      loggedIn: true,
+    });
+  });
+
+  it("keeps the trimmed CLI expiry only across session reads of the same account", () => {
+    const loginExpiresAt = "2027-01-23T19:53:41.232Z";
+    const cli = parseCliAuthStatus(
+      JSON.stringify({ ...JSON.parse(CLI_SUBSCRIPTION), loginExpiresAt: ` ${loginExpiresAt} ` }),
+    )!;
+    expect(cli.loginExpiresAt).toBe(loginExpiresAt);
+    const stored = cliAuthIdentity(cli);
+    const session = (email: string) => fromAccountInfo({ subscriptionType: "max", email })!;
+    expect(mergeAuthStatus(stored, session("user@example.com"), "session").loginExpiresAt).toBe(
+      loginExpiresAt,
+    );
+    expect(
+      mergeAuthStatus(stored, session("other@example.com"), "session").loginExpiresAt,
+    ).toBeUndefined();
+    expect(
+      mergeAuthStatus(stored, fromCliStatus(CLI_LOGGED_OUT)!, "cli").loginExpiresAt,
+    ).toBeUndefined();
+    expect(
+      mergeAuthStatus(stored, fromCliStatus(CLI_SUBSCRIPTION)!, "cli").loginExpiresAt,
+    ).toBeUndefined();
+    expect(toAcpAuthStatus(stored, true)).toEqual({ state: "unauthenticated" });
+    const key = cliAuthIdentity({ ...cli, apiKeySource: "env" });
+    expect(key.loginExpiresAt).toBeUndefined();
+    expect(toAcpAuthStatus({ ...key, loginExpiresAt })).toEqual(toAcpAuthStatus(key));
+  });
+
   it.each([
     "central proxy start",
     "/opt/tools/central proxy start --arbitrary-flag",
@@ -755,6 +787,15 @@ describe("auth status over ACP", () => {
     expect(response.agentCapabilities?._meta?.authStatus).toEqual({});
     // The marker lives in agentCapabilities only — never at the top level.
     expect(response._meta?.authStatus).toBeUndefined();
+  });
+
+  it("includes the CLI login expiry in the active ACP account", async () => {
+    const loginExpiresAt = "2027-01-23T19:53:41.232Z";
+    statusStdout = JSON.stringify({ ...JSON.parse(CLI_SUBSCRIPTION), loginExpiresAt });
+    await initialize();
+    expect(authStatusUpdate.mock.lastCall?.[0]).toMatchObject({
+      accounts: [{ _meta: { claudeCode: { kind: "account", plan: "max", loginExpiresAt } } }],
+    });
   });
 
   it("advertises auth.status and sends auth/status_update with each _auth/status_update", async () => {

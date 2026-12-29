@@ -117,16 +117,20 @@ export class AuthStatusReporter {
     if (!next) {
       return;
     }
-    if (!sameAuthStatus(this.current, next)) {
+    const previous = this.current;
+    const { loginExpiresAt, ...identity } = next;
+    // Remember expiry-only refreshes for later session reads, but never
+    // carry an expiry across a refusal or into the legacy notification.
+    this.current = refused || !loginExpiresAt ? identity : next;
+    if (!sameAuthStatus(previous, next)) {
       // The built-in models and the quota of Claude Code depend on the account.
-      if (this.current) {
+      if (previous) {
         forgetKnownModels();
-        if (!sameIdentity(this.current, next)) this.options.onAccountChange?.();
+        if (!sameIdentity(previous, next)) this.options.onAccountChange?.();
       }
-      this.current = next;
       // Older clients still get the actual identity, including one the guard refused.
       void Promise.resolve()
-        .then(() => this.options.push(next))
+        .then(() => this.options.push(identity))
         .catch((error) => {
           this.options.logger.error("Failed to send _auth/status_update:", error);
         });
@@ -378,7 +382,7 @@ export class AuthStatusReporter {
       !isClaudeEnterprisePlan(cli.subscriptionType);
     this.set(merged, refused);
     this.options.onProbe?.(status.kind);
-    return merged;
+    return this.current;
   }
 }
 

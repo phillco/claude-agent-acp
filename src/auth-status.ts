@@ -76,6 +76,8 @@ export type AuthStatus = {
    *  Clients render it under `label`, falling back to `account.email`. */
   detail?: string;
   account?: AuthStatusAccount;
+  /** CLI login expiry, reported only on the ACP account. */
+  loginExpiresAt?: string;
   /** Vendor-namespaced extras, e.g. `{claudeCode: {...}}`. */
   vendor?: Record<string, unknown>;
 };
@@ -123,11 +125,13 @@ export function toAcpAuthStatus(status: AuthStatus | undefined, refused = false)
   if (status.detail) account.description = status.detail;
   if (status.account?.email) account.email = status.account.email;
   if (status.account?.organization) account.organization = status.account.organization;
+  const loginExpiresAt = status.kind === "account" && loginExpiry(status.loginExpiresAt);
   account._meta = {
     claudeCode: {
       kind: status.kind,
       ...(status.detail !== undefined ? { detail: status.detail } : {}),
       ...(status.account?.plan !== undefined ? { plan: status.account.plan } : {}),
+      ...(loginExpiresAt ? { loginExpiresAt } : {}),
     },
   };
   return { state: "authenticated", accounts: [account] };
@@ -137,6 +141,7 @@ export function toAcpAuthStatus(status: AuthStatus | undefined, refused = false)
  *  and the logged-out case exits 1 while still printing valid JSON. */
 export type CliAuthStatus = {
   loggedIn?: boolean;
+  loginExpiresAt?: string;
   authMethod?: string;
   apiProvider?: string;
   apiKeySource?: string;
@@ -236,6 +241,10 @@ export function fromAccountInfo(
   });
 }
 
+function loginExpiry(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
 /** An unreadable `claude auth status --json` result is unknown, not signed out. */
 export function parseCliAuthStatus(stdout: string): CliAuthStatus | undefined {
   let parsed: unknown;
@@ -251,10 +260,20 @@ export function parseCliAuthStatus(stdout: string): CliAuthStatus | undefined {
   if (typeof status.loggedIn !== "boolean") {
     return undefined;
   }
+  const expiry = loginExpiry(status.loginExpiresAt);
+  if (expiry) status.loginExpiresAt = expiry;
+  else delete status.loginExpiresAt;
   return status;
 }
 
 export function cliAuthIdentity(status: CliAuthStatus, apiKeyHelper?: string): AuthStatus {
+  const identity = mapCliIdentity(status, apiKeyHelper);
+  const loginExpiresAt = loginExpiry(status.loginExpiresAt);
+  if (identity.kind === "account" && loginExpiresAt) identity.loginExpiresAt = loginExpiresAt;
+  return identity;
+}
+
+function mapCliIdentity(status: CliAuthStatus, apiKeyHelper?: string): AuthStatus {
   // `loggedIn` tracks the claude.ai login only. On a 3P backend (Bedrock,
   // Vertex, …) it is false while the credentials live outside the agent, so the
   // backend must decide the kind before the logged-out shortcut runs.
@@ -393,6 +412,10 @@ export function mergeAuthStatus(
     return next;
   }
   const merged: AuthStatus = { ...next };
+  // AccountInfo never carries the expiry. A fresh CLI read can remove it.
+  if (source === "session" && previous.loginExpiresAt && !next.loginExpiresAt) {
+    merged.loginExpiresAt = previous.loginExpiresAt;
+  }
   if (merged.detail === undefined && previous.detail !== undefined) {
     merged.detail = previous.detail;
   }
@@ -417,10 +440,8 @@ export function mergeAuthStatus(
 }
 
 /**
- * Do two payloads carry the same information? Unlike {@link sameIdentity},
- * which asks "is this the same login", this compares every rendered field, so
- * a richer read of one login is NOT the same. Callers use it to suppress a
- * push that would tell the client nothing new.
+ * Compares the legacy identity fields. A login expiry refresh changes only
+ * the ACP payload, which the reporter compares separately.
  *
  * `a` undefined means "nothing reported yet", which never equals a payload.
  */

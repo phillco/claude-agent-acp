@@ -14724,6 +14724,14 @@ describe("ACP v2 auth", () => {
   });
 
   it("advertises auth.status, sends auth/status_update, and answers auth/status", async () => {
+    const loginExpiresAt = "2027-01-23T19:53:41.232Z";
+    execFileSpy.mockImplementation((...invocation: unknown[]) => {
+      const callback = invocation[invocation.length - 1] as (...a: unknown[]) => void;
+      callback(null, {
+        stdout: JSON.stringify({ ...JSON.parse(CLI_SUBSCRIPTION), loginExpiresAt }),
+        stderr: "",
+      });
+    });
     const { app, authUpdate, acpAuthUpdates } = v2Client();
     const status = await app.connectWith(connectRouter(), async (agent) => {
       const response = await initializeV2(agent);
@@ -14734,7 +14742,9 @@ describe("ACP v2 auth", () => {
 
     expect(status).toMatchObject({
       state: "authenticated",
-      accounts: [{ active: true, email: "user@example.com" }],
+      accounts: [
+        { active: true, email: "user@example.com", _meta: { claudeCode: { loginExpiresAt } } },
+      ],
     });
     // The same payload as the notification, and the unchanged read of
     // `auth/status` sent no second one.
