@@ -746,6 +746,33 @@ describe("createSession options merging", () => {
     expect(capturedOptions?.env?.HOME).toBe("/custom/home");
   });
 
+  describe("subagent progress summaries", () => {
+    const params = { cwd: process.cwd(), mcpServers: [] };
+    const clientCapabilities = { _meta: { claudeCode: { agentProgressSummaries: true } } };
+
+    it("leaves the SDK option unset without the capability", async () => {
+      await agent.newSession(params);
+      expect(capturedOptions).not.toHaveProperty("agentProgressSummaries");
+    });
+
+    it("keeps the capability default on warm load and resume until explicitly overridden", async () => {
+      await agent.initialize({ protocolVersion: 1, clientCapabilities });
+      const { sessionId } = await agent.newSession(params);
+      expect(capturedOptions?.agentProgressSummaries).toBe(true);
+      await agent.loadSession({ sessionId, ...params });
+      await agent.resumeSession({ sessionId, ...params });
+      expect(queryStarts).toBe(1);
+
+      await agent.loadSession({
+        sessionId,
+        ...params,
+        _meta: { claudeCode: { options: { agentProgressSummaries: false } } },
+      });
+      expect(queryStarts).toBe(2);
+      expect(capturedOptions?.agentProgressSummaries).toBe(false);
+    });
+  });
+
   describe("the predicted follow-up prompt", () => {
     const AIR = { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } };
     const ADVERTISED = { session: { promptSuggestions: {} } };

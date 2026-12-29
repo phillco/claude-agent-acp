@@ -26142,33 +26142,250 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     await agent.sessions["test-session"]?.consumer;
   });
 
-  describe("a failed subagent that SendMessage resumes", () => {
-    const taskUpdated = (status: string) => ({
-      type: "system",
-      subtype: "task_updated",
-      task_id: "agent-1",
-      patch: { status },
-      uuid: randomUUID(),
-      session_id: "test-session",
+  const taskUpdated = (status: string) => ({
+    type: "system",
+    subtype: "task_updated",
+    task_id: "agent-1",
+    patch: { status },
+    uuid: randomUUID(),
+    session_id: "test-session",
+  });
+  const sendMessageResult = () => ({
+    type: "user",
+    parent_tool_use_id: null,
+    uuid: randomUUID(),
+    session_id: "test-session",
+    tool_use_result: {
+      success: true,
+      message: "Resuming agent agent-1",
+      resumedAgentId: "agent-1",
+    },
+    message: {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "toolu_send", content: "Resuming agent agent-1" },
+      ],
+    },
+  });
+
+  const sendMessageCall = () => ({
+    ...assistantText(""),
+    message: {
+      ...assistantText("").message,
+      stop_reason: "tool_use",
+      content: [
+        {
+          type: "tool_use",
+          id: "toolu_send",
+          name: "SendMessage",
+          input: { to: "agent-1", message: "Check the tests too", summary: "tests" },
+        },
+      ],
+    },
+  });
+
+  describe("claudeCode.agentProgressSummaries", () => {
+    const sessionId = "test-session";
+    const taskId = "agent-1";
+    const started = (id = taskId, run_id = "run-1") => ({
+      ...subagentStarted(id),
+      task_type: "local_agent",
+      is_backgrounded: true,
+      run_id,
     });
-    const sendMessageResult = () => ({
-      type: "user",
-      parent_tool_use_id: null,
+    const progress = (id = taskId, run_id = "run-1") => ({
+      type: "system",
+      subtype: "task_progress",
+      task_id: id,
+      run_id,
+      summary: "Reading files",
+      description: "Explore the project",
+      usage: { total_tokens: 100, tool_uses: 2, duration_ms: 1000 },
       uuid: randomUUID(),
-      session_id: "test-session",
-      tool_use_result: {
-        success: true,
-        message: "Resuming agent agent-1",
-        resumedAgentId: "agent-1",
+      session_id: sessionId,
+    });
+    const update = (id = taskId, summary = "Reading files", runId = "run-1") => ({
+      sessionUpdate: "subagent_progress_update",
+      taskId: id,
+      toolUseId: `toolu_${id}`,
+      runId,
+      summary,
+    });
+    const cleared = update(taskId, "");
+
+    const prompt = { sessionId, prompt: [{ type: "text" as const, text: "explore" }] };
+
+    async function progressClient(
+      capabilities: ClientCapabilities = {
+        _meta: { claudeCode: { agentProgressSummaries: true } },
       },
-      message: {
-        role: "user",
-        content: [
-          { type: "tool_result", tool_use_id: "toolu_send", content: "Resuming agent agent-1" },
-        ],
+    ) {
+      const updates: AcpSessionNotification["update"][] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async ({ update }: AcpSessionNotification) => {
+            if (update.sessionUpdate === "subagent_progress_update") updates.push(update);
+          },
+        } as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+      await initializeClient(agent, capabilities);
+      return { agent, updates };
+    }
+
+    async function run(messages: unknown[], capabilities?: ClientCapabilities) {
+      const { agent, updates } = await progressClient(capabilities);
+      // Distinguish a real terminal clear from the fallback at stream end.
+      let beforeEnd: typeof updates = [];
+      injectGeneratorSession(agent, async function* (input) {
+        yield userEcho((await input[Symbol.asyncIterator]().next()).value);
+        yield* messages;
+        beforeEnd = updates.slice();
+      });
+      await agent.prompt(prompt);
+      return { beforeEnd, updates };
+    }
+
+    it.each([{}, { _meta: { claudeCode: { agentProgressSummaries: "true" } } }])(
+      "sends nothing without explicit opt-in %j",
+      async (capabilities) => {
+        const { updates } = await run(
+          [started(), progress(), taskNotification(taskId)],
+          capabilities,
+        );
+        expect(updates).toEqual([]);
       },
+    );
+
+    it("trims and deduplicates foreground and background summaries, excluding shells and MCP", async () => {
+      const { beforeEnd } = await run([
+        { ...started("fg"), is_backgrounded: false },
+        { ...progress("fg"), summary: " Reading files  " },
+        progress("fg"),
+        { ...progress("fg"), summary: "   " },
+        { ...started(), subagent_type: undefined },
+        { ...progress(), tool_use_id: "specific" },
+        ...["local_bash", "mcp_task"].flatMap((task_type) => [
+          { ...started(task_type), task_type, subagent_type: undefined },
+          progress(task_type),
+        ]),
+        backgroundTasksChanged([]),
+      ]);
+      expect(beforeEnd).toStrictEqual([
+        update("fg"),
+        { ...update(), toolUseId: "specific" },
+        { ...cleared, toolUseId: "specific" },
+      ]);
     });
 
+    it.each([
+      ["notification", taskNotification(taskId)],
+      ["stop", { ...taskNotification(taskId), status: "stopped" }],
+      ["terminal patch", taskUpdated("completed")],
+      ["kill", taskUpdated("killed")],
+      ["background reconciliation", backgroundTasksChanged([])],
+      ["a new run", started(taskId, "run-2")],
+      ["a running patch", { ...taskUpdated("running"), run_id: "run-2" }],
+    ] as const)("clears immediately on %s", async (_, end) => {
+      const { beforeEnd } = await run([started(), progress(), end]);
+      expect(beforeEnd).toStrictEqual([update(), cleared]);
+    });
+
+    it("clears the prior delegation when SendMessage resumes it without a task_started", async () => {
+      const { beforeEnd } = await run([
+        started(),
+        progress(),
+        sendMessageCall(),
+        sendMessageResult(),
+      ]);
+      expect(beforeEnd).toStrictEqual([update(), cleared]);
+    });
+
+    it("attributes progress before start and on resume, ignoring late frames of the first run", async () => {
+      const { beforeEnd } = await run([
+        { ...progress("early"), subagent_type: "Explore" },
+        taskNotification("early"),
+        started(),
+        taskUpdated("completed"),
+        progress(taskId, "run-2"),
+        progress(),
+        { ...taskNotification(taskId), run_id: "run-1" },
+        { ...taskUpdated("completed"), run_id: "run-2" },
+      ]);
+      expect(beforeEnd).toStrictEqual([
+        {
+          sessionUpdate: "subagent_progress_update",
+          taskId: "early",
+          runId: "run-1",
+          summary: "Reading files",
+        },
+        { sessionUpdate: "subagent_progress_update", taskId: "early", runId: "run-1", summary: "" },
+        update(taskId, "Reading files", "run-2"),
+        update(taskId, "", "run-2"),
+      ]);
+    });
+
+    it("reconciles a resumed summary even before the running patch", async () => {
+      const { beforeEnd } = await run([
+        started(),
+        taskUpdated("completed"),
+        progress(taskId, "run-2"),
+        backgroundTasksChanged([taskId]),
+        { ...progress(taskId, "run-2"), summary: "Writing tests" },
+        backgroundTasksChanged([]),
+      ]);
+      expect(beforeEnd).toStrictEqual([
+        update(taskId, "Reading files", "run-2"),
+        update(taskId, "Writing tests", "run-2"),
+        update(taskId, "", "run-2"),
+      ]);
+    });
+
+    it("clears a retained foreground summary when activation sweeps the leaked task", async () => {
+      const { agent, updates } = await progressClient();
+      const frames = new Pushable<unknown>();
+      injectGeneratorSession(agent, async function* (input) {
+        const iter = input[Symbol.asyncIterator]();
+        yield userEcho((await iter.next()).value);
+        yield { ...started(), is_backgrounded: false };
+        yield progress();
+        yield backgroundTasksChanged([]);
+        for (let i = 0; i < 2; i++) {
+          yield resultMessage();
+          yield idle();
+          yield userEcho((await iter.next()).value);
+        }
+        yield* frames;
+      });
+      await agent.prompt(prompt);
+      await agent.prompt(prompt);
+      expect(updates).toStrictEqual([update()]);
+      const third = agent.prompt(prompt);
+      await frames.drained();
+      expect(updates).toStrictEqual([update(), cleared]);
+      frames.end();
+      await third;
+    });
+
+    it("keeps summaries across a conversation reset and clears them all at EOF", async () => {
+      const { beforeEnd, updates } = await run([
+        started(),
+        progress(),
+        started("other"),
+        progress("other"),
+        {
+          type: "conversation_reset",
+          new_conversation_id: randomUUID(),
+          uuid: randomUUID(),
+          session_id: sessionId,
+        },
+      ]);
+      expect(beforeEnd).toStrictEqual([update(), update("other")]);
+      expect(updates).toStrictEqual([...beforeEnd, cleared, update("other", "")]);
+    });
+  });
+
+  describe("a failed subagent that SendMessage resumes", () => {
     /** Turn 1 spawns agent-1, which fails inside the turn. Turn 2 resumes it
      *  with `resume` and holds at `gate` until the test releases it; then
      *  agent-1 completes and the model sends its followup. */
@@ -26307,23 +26524,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     });
 
     it("passes the SendMessage text as the prompt of the resumed generation", async () => {
-      const sendMessageCall = {
-        ...assistantText(""),
-        message: {
-          ...assistantText("").message,
-          stop_reason: "tool_use",
-          content: [
-            {
-              type: "tool_use",
-              id: "toolu_send",
-              name: "SendMessage",
-              input: { to: "agent-1", message: "Check the tests too", summary: "tests" },
-            },
-          ],
-        },
-      };
       const { agent, updates, release, start } = run(
-        [sendMessageCall, taskUpdated("running"), sendMessageResult()],
+        [sendMessageCall(), taskUpdated("running"), sendMessageResult()],
         { subagents: true },
       );
       const { second } = await start();

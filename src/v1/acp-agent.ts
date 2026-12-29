@@ -519,6 +519,10 @@ import {
 } from "../context-window.js";
 import { clientSupportsDecodeTiming, DecodeTimer } from "../decode-timing.js";
 import { ApiRetryReporter, clientSupportsApiRetry } from "../api-retry.js";
+import {
+  clientSupportsAgentProgressSummaries,
+  SubagentProgressReporter,
+} from "../subagent-progress.js";
 import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import {
   STARTUP_FAILURE_RESULTS_ENV,
@@ -1467,6 +1471,7 @@ export type Session = {
    *  does not finish it because background work may outlive a prompt. */
   asyncTaskRuntime?: AsyncTaskRuntime;
   apiRetry?: ApiRetryReporter;
+  subagentProgress?: SubagentProgressReporter;
   /** The consumer's compaction lifecycle, exposed so the PostCompact hook can
    *  hand it the retained summary. */
   contextCompaction?: ContextCompactionLifecycle;
@@ -4161,6 +4166,17 @@ export class ClaudeAcpAgent {
         )
       : undefined;
     session.apiRetry = apiRetry;
+    const subagentProgress = clientSupportsAgentProgressSummaries(this.clientCapabilities)
+      ? new SubagentProgressReporter(
+          (update) => sendUpdate({ sessionId: params.sessionId, update }),
+          (error) =>
+            this.logger.error(
+              `Session ${params.sessionId}: subagent_progress_update failed`,
+              error,
+            ),
+        )
+      : undefined;
+    session.subagentProgress = subagentProgress;
 
     const finishLifecycle = async (
       nativeState: "completed" | "failed" | "cancelled",
@@ -4174,6 +4190,7 @@ export class ClaudeAcpAgent {
       // The query ended, and its background commands with it. Before the
       // subagents end: a subagent's terminal is on its session.
       if (!mayStillRun) {
+        if (subagentProgress) await subagentProgress.clearAll();
         await session.background
           .queryEnded(sendUpdate)
           .catch((error) =>
@@ -4394,13 +4411,15 @@ export class ClaudeAcpAgent {
       // calls would otherwise burn the whole grace in seconds of wall time
       // while the corrective level is still in flight, and they interact
       // with no tasks — a later real turn still bounds growth.
+      let clearing: Promise<void> | undefined;
       if (!turn.isLocalOnlyCommand) {
         for (const [taskId, record] of session.liveBackgroundTasks) {
           if (!record.endedPerLevel) {
             continue;
           }
           if (record.endedPerLevel === "sweep-armed") {
-            settleLiveBackgroundTask(session, taskId);
+            // Clears are serialized. Finish activation before waiting for the last one.
+            clearing = settleLiveTask(taskId);
           } else {
             record.endedPerLevel = "sweep-armed";
           }
@@ -4411,6 +4430,7 @@ export class ClaudeAcpAgent {
       // handler), activation is the first sign that Claude Code took the
       // prompt in: its echo, or for an echo-less command, its result.
       reportInserted(turn);
+      return clearing;
     };
 
     /** Report that Claude Code took the turn's prompt in, once. A turn can be
@@ -4570,7 +4590,7 @@ export class ClaudeAcpAgent {
         return;
       }
       if (asyncTasks.autonomousTurnOpen) await asyncTasks.autonomousTurnEnded("completed");
-      activateTurn(head);
+      await activateTurn(head);
     };
 
     /** Result-time bookkeeping that must run whether or not the result can be
@@ -4743,6 +4763,7 @@ export class ClaudeAcpAgent {
     /** Settles a task. */
     const settleLiveTask = (taskId: string) => {
       settleLiveBackgroundTask(session, taskId);
+      return subagentProgress?.clear(taskId);
     };
 
     /** Registers a settled subagent again when the SDK resumes it without a
@@ -6181,6 +6202,9 @@ export class ClaudeAcpAgent {
                   usage: message.usage,
                   tool_use_id: message.tool_use_id,
                 });
+                if (subagentProgress && message.summary) {
+                  await subagentProgress.taskProgress(message, session);
+                }
                 break;
               case "task_started":
                 if (isLateTaskRun(session, message.task_id, message.run_id)) {
@@ -6212,6 +6236,16 @@ export class ClaudeAcpAgent {
                   parentTaskId: message.parent_task_id,
                   taskType: message.task_type,
                 });
+                if (
+                  subagentProgress &&
+                  (message.subagent_type || message.task_type === "local_agent")
+                ) {
+                  await subagentProgress.startRun(
+                    message.task_id,
+                    message.tool_use_id,
+                    message.run_id,
+                  );
+                }
                 await subagents.taskStarted(
                   {
                     taskId: message.task_id,
@@ -6291,7 +6325,7 @@ export class ClaudeAcpAgent {
                     session.liveBackgroundTasks.get(message.task_id)?.parentToolUseId,
                   );
                 }
-                settleLiveTask(message.task_id);
+                await settleLiveTask(message.task_id);
                 break;
               case "task_updated":
                 if (isLateTaskRun(session, message.task_id, message.run_id)) {
@@ -6340,7 +6374,7 @@ export class ClaudeAcpAgent {
                   if (message.patch.status === "killed") {
                     await closeStoppedSubagentToolCalls(parentToolUseId);
                   }
-                  settleLiveTask(message.task_id);
+                  await settleLiveTask(message.task_id);
                 } else if (
                   message.patch.status === "running" ||
                   message.patch.status === "pending"
@@ -6348,6 +6382,9 @@ export class ClaudeAcpAgent {
                   // The SDK can resume a finished subagent under the same
                   // agent id without a new task_started.
                   resumeLiveTask(message.task_id);
+                  if (subagentProgress && message.run_id) {
+                    await subagentProgress.startRun(message.task_id, undefined, message.run_id);
+                  }
                   await subagents.taskResumed(
                     message.task_id,
                     sendUpdate,
@@ -6513,8 +6550,11 @@ export class ClaudeAcpAgent {
                 // simply no-ops here, and since SDK 0.3.292 a finishing
                 // task's level follows its settle bookends, which already
                 // removed the entry.
-                if (session.liveBackgroundTasks.size > 0) {
+                if (session.liveBackgroundTasks.size > 0 || subagentProgress) {
                   const live = new Set(message.tasks.map((t) => t.task_id));
+                  if (subagentProgress) {
+                    await subagentProgress.backgroundTasksChanged(live, session);
+                  }
                   for (const [taskId, record] of session.liveBackgroundTasks) {
                     if (live.has(taskId)) {
                       // The level proves the task live in the background
@@ -7508,7 +7548,7 @@ export class ClaudeAcpAgent {
                   if (asyncTasks.autonomousTurnOpen) {
                     await asyncTasks.autonomousTurnEnded("completed");
                   }
-                  activateTurn(queued);
+                  await activateTurn(queued);
                 }
                 break;
               }
@@ -7890,6 +7930,9 @@ export class ClaudeAcpAgent {
                 // started ended, and then resumes nothing.
                 if (!subagents.isEndedDelegation(resumedAgentId, resume?.toolUseId)) {
                   resumeLiveTask(resumedAgentId);
+                  if (subagentProgress && resume?.toolUseId) {
+                    await subagentProgress.startRun(resumedAgentId, resume.toolUseId);
+                  }
                   await subagents.sendMessageResumed(
                     resumedAgentId,
                     sendUpdate,
@@ -8680,6 +8723,7 @@ export class ClaudeAcpAgent {
     }
     session.queryClosed = true;
     void session.apiRetry?.clear();
+    session.subagentProgress?.close();
     for (const [sessionId, candidate] of Object.entries(this.sessions)) {
       if (candidate !== session) continue;
       // Its list row now shows what the registry and the transcript tell.
@@ -11459,6 +11503,9 @@ export class ClaudeAcpAgent {
       // Before `userProvidedOptions`, so a client that passes
       // `promptSuggestions: false` keeps it off.
       ...promptSuggestionOptions(suggestionForms),
+      ...(clientSupportsAgentProgressSummaries(this.clientCapabilities)
+        ? { agentProgressSummaries: true }
+        : {}),
       // Before `userProvidedOptions`, so a client's own `mcpServersDelivery`
       // and `settingsDelivery` win.
       ...cliDelivery(userProvidedOptions?.extraArgs),

@@ -10,6 +10,7 @@ import {
   isAirClient,
 } from "./air-extension.js";
 import type { ApiRetryUpdate } from "./api-retry.js";
+import type { SubagentProgressUpdate } from "./subagent-progress.js";
 
 export { AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY } from "./air-extension.js";
 
@@ -175,6 +176,7 @@ export type AsyncTaskStateUpdate = {
 export type AcpSessionUpdate =
   | SessionNotification["update"]
   | ApiRetryUpdate
+  | SubagentProgressUpdate
   | SubagentSpawnedUpdate
   | SubagentStateUpdate
   | AsyncTaskSpawnedUpdate
