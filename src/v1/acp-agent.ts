@@ -597,16 +597,31 @@ const TOOL_USE_WAIT_MS = 2_000;
  *  a later resume (see `resumableSubagents`). */
 const MAX_RESUMABLE_SUBAGENTS = 256;
 
+type TaskAttribution = {
+  parentToolUseId?: string;
+  isSubagent: boolean;
+  /** The task's kind (`task_started.task_type`), such as `local_bash` or
+   *  `local_workflow`. Absent when Claude Code did not say. */
+  taskType?: string;
+};
+
+function isResumableSubagent(session: Session, task: TaskAttribution): boolean {
+  // A local_agent without subagent_type still reports progress. Keep its
+  // original classification so resuming it doesn't add a turn hold.
+  return task.isSubagent || (!!session.subagentProgress && task.taskType === "local_agent");
+}
+
 /** Removes a settled task from `liveBackgroundTasks`. A subagent keeps its
  *  parent tool call in `resumableSubagents` for a later resume. */
 function settleLiveBackgroundTask(session: Session, taskId: string): void {
   const record = session.liveBackgroundTasks.get(taskId);
   if (!record) return;
   session.liveBackgroundTasks.delete(taskId);
-  if (!record.isSubagent) return;
+  if (!isResumableSubagent(session, record)) return;
   const resumable = (session.resumableSubagents ??= new Map());
   resumable.delete(taskId);
-  resumable.set(taskId, { parentToolUseId: record.parentToolUseId });
+  const { parentToolUseId, isSubagent, taskType } = record;
+  resumable.set(taskId, { parentToolUseId, isSubagent, taskType });
   if (resumable.size > MAX_RESUMABLE_SUBAGENTS) {
     const oldest = resumable.keys().next().value;
     if (oldest !== undefined) resumable.delete(oldest);
@@ -1388,12 +1403,7 @@ export type Session = {
    *  the level's universe). */
   liveBackgroundTasks: Map<
     string,
-    {
-      parentToolUseId?: string;
-      isSubagent: boolean;
-      /** The task's kind (`task_started.task_type`), such as `local_bash` or
-       *  `local_workflow`. Absent when Claude Code did not say. */
-      taskType?: string;
+    TaskAttribution & {
       /** Whether the task runs in the background, so that the tool call that
        *  spawned it does not wait on it (`task_started.is_backgrounded`, or a
        *  later `task_updated` patch). Absent when Claude Code did not say. */
@@ -1437,12 +1447,10 @@ export type Session = {
    *  `liveBackgroundTasks`. The SDK can resume such a subagent under the same
    *  agent id without a new `task_started` (a running `task_updated` patch or
    *  a SendMessage `resumedAgentId`). The resume signal puts the subagent back
-   *  into `liveBackgroundTasks` from this record, so the resuming turn holds
-   *  and its permission requests keep their attribution. For a client that
-   *  gets no hold (see `endsTurnsWithLiveSubagents`) the resuming turn does
-   *  not hold, and the attribution stays the same. Bounded by
+   *  into `liveBackgroundTasks` with its original attribution and eligibility
+   *  for a turn hold (see `turnAwaitingSubagents`). Bounded by
    *  `MAX_RESUMABLE_SUBAGENTS`, oldest first. */
-  resumableSubagents?: Map<string, { parentToolUseId?: string }>;
+  resumableSubagents?: Map<string, TaskAttribution>;
   /** The latest `run_id` seen on each task's events, so a late frame of an
    *  earlier run is dropped (see `isLateTaskRun`). Run ids are per CLI
    *  process, as is a session. Bounded by `MAX_TASK_RUN_IDS`, oldest first. */
@@ -4768,14 +4776,18 @@ export class ClaudeAcpAgent {
 
     /** Registers a settled subagent again when the SDK resumes it without a
      *  new `task_started`. The active turn is the one that resumed it, so it
-     *  holds until the subagent settles again, unless the client gets no
-     *  hold (see `endsTurnsWithLiveSubagents`). A repeated resume signal
+     *  can hold on the same terms as the spawning turn. A repeated resume signal
      *  finds the subagent live and changes nothing. */
     const resumeLiveTask = (taskId: string) => {
       if (session.liveBackgroundTasks.has(taskId)) return;
       const settled = session.resumableSubagents?.get(taskId);
       // Claude Code always resumes a subagent in the background.
-      if (settled) registerLiveTask(taskId, settled.parentToolUseId, true, { backgrounded: true });
+      if (settled) {
+        registerLiveTask(taskId, settled.parentToolUseId, settled.isSubagent, {
+          backgrounded: true,
+          taskType: settled.taskType,
+        });
+      }
     };
 
     /** Whether any background subagent this turn spawned is still live —
@@ -6566,7 +6578,7 @@ export class ClaudeAcpAgent {
                       record.endedPerLevel = undefined;
                       continue;
                     }
-                    if (record.isSubagent) {
+                    if (isResumableSubagent(session, record)) {
                       // The level's universe is BACKGROUND tasks only, so a
                       // live sync (foreground) subagent is legitimately
                       // absent — deleting its entry would strand its

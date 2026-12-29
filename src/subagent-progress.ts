@@ -35,7 +35,8 @@ type TaskRegistry = {
 };
 
 export class SubagentProgressReporter {
-  private readonly active = new Map<string, Progress>();
+  // A SendMessage result can identify the delegation before its first summary.
+  private readonly active = new Map<string, Partial<Progress>>();
   private pending = Promise.resolve();
   private closed = false;
 
@@ -54,9 +55,15 @@ export class SubagentProgressReporter {
       ? live.isSubagent || live.taskType === "local_agent"
       : message.subagent_type || resumable;
     if (!isSubagent) return;
+    const current = this.active.get(message.task_id);
+    const delegation =
+      current?.runId && message.run_id && current.runId !== message.run_id
+        ? undefined
+        : current?.toolUseId;
     await this.publish({
       taskId: message.task_id,
-      toolUseId: message.tool_use_id ?? live?.parentToolUseId ?? resumable?.parentToolUseId,
+      toolUseId:
+        message.tool_use_id ?? delegation ?? live?.parentToolUseId ?? resumable?.parentToolUseId,
       runId: message.run_id,
       summary: message.summary,
     });
@@ -93,20 +100,26 @@ export class SubagentProgressReporter {
 
   async startRun(taskId: string, toolUseId?: string, runId?: string): Promise<void> {
     const prev = this.active.get(taskId);
-    if (!prev || (prev.runId && runId && runId < prev.runId)) return;
+    if (this.closed || (prev?.runId && runId && runId < prev.runId)) return;
     // Progress may precede task_started, which then supplies missing IDs.
     if (
-      (runId && prev.runId && runId !== prev.runId) ||
-      (toolUseId && prev.toolUseId && toolUseId !== prev.toolUseId)
+      (runId && prev?.runId && runId !== prev.runId) ||
+      (toolUseId && prev?.toolUseId && toolUseId !== prev.toolUseId)
     ) {
       await this.clear(taskId);
     }
+    if (this.closed) return;
+    const current = this.active.get(taskId);
+    if (!current && toolUseId) this.active.set(taskId, { toolUseId, runId });
+    // A running patch can identify the run after the SendMessage result.
+    if (current && !current.summary) current.runId ??= runId;
   }
 
   clear(taskId: string): Promise<void> {
     const prev = this.active.get(taskId);
     if (!prev) return this.pending;
     this.active.delete(taskId);
+    if (!prev.summary) return this.pending;
     return this.enqueue(taskId, { ...prev, summary: "" });
   }
 

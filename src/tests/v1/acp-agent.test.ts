@@ -26301,6 +26301,58 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       expect(beforeEnd).toStrictEqual([update(), cleared]);
     });
 
+    it.each([
+      ["SendMessage", [sendMessageCall(), sendMessageResult()], {}],
+      ["the first progress frame", [], { tool_use_id: "toolu_send" }],
+    ] as const)(
+      "keeps the delegation from %s when later summaries omit the tool ID",
+      async (_, resume, ids) => {
+        const next = () => progress(taskId, "run-2");
+        const { beforeEnd } = await run([
+          started(),
+          taskUpdated("completed"),
+          ...resume,
+          { ...taskUpdated("running"), run_id: "run-2" },
+          { ...next(), ...ids },
+          next(),
+          { ...next(), summary: "Writing tests" },
+          { ...taskUpdated("completed"), run_id: "run-2" },
+        ]);
+        expect(beforeEnd).toStrictEqual(
+          ["Reading files", "Writing tests", ""].map((summary) => ({
+            ...update(taskId, summary, "run-2"),
+            toolUseId: "toolu_send",
+          })),
+        );
+      },
+    );
+
+    it("doesn't carry a SendMessage ID into a newer run when the first resume had no summary", async () => {
+      const { beforeEnd } = await run([
+        started(),
+        taskUpdated("completed"),
+        sendMessageCall(),
+        sendMessageResult(),
+        { ...taskUpdated("running"), run_id: "run-2" },
+        progress(taskId, "run-3"),
+      ]);
+      expect(beforeEnd).toStrictEqual([update(taskId, "Reading files", "run-3")]);
+    });
+
+    it("recognizes a resumed local_agent without a subagent_type", async () => {
+      const { beforeEnd } = await run([
+        { ...started(), subagent_type: undefined },
+        taskUpdated("completed"),
+        { ...taskUpdated("running"), run_id: "run-2" },
+        progress(taskId, "run-2"),
+        { ...taskUpdated("completed"), run_id: "run-2" },
+      ]);
+      expect(beforeEnd).toStrictEqual([
+        update(taskId, "Reading files", "run-2"),
+        update(taskId, "", "run-2"),
+      ]);
+    });
+
     it("attributes progress before start and on resume, ignoring late frames of the first run", async () => {
       const { beforeEnd } = await run([
         { ...progress("early"), subagent_type: "Explore" },
