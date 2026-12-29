@@ -59,13 +59,15 @@ export class ApiRetryReporter {
 
   endsRetry(message: SDKMessage): boolean {
     if (!this.apiRetryActive) return false;
+    if (message.type === "result") return true;
+    if (message.type !== "assistant" && message.type !== "stream_event") return false;
+    // A background subagent can keep streaming while the root request waits.
+    if (message.parent_tool_use_id !== null) return false;
     return (
-      message.type === "result" ||
       message.type === "assistant" ||
-      (message.type === "stream_event" &&
-        (message.event.type === "message_start" ||
-          message.event.type === "content_block_start" ||
-          message.event.type === "content_block_delta"))
+      message.event.type === "message_start" ||
+      message.event.type === "content_block_start" ||
+      message.event.type === "content_block_delta"
     );
   }
 

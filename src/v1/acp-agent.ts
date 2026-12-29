@@ -5859,6 +5859,14 @@ export class ClaudeAcpAgent {
                   // here. An idle that an earlier cycle's result owes can lag
                   // past the cycle's first output, so it does not end the cycle.
                   if (asyncTasks.idleEndsAutonomousTurn(session.owedTrailingIdles)) {
+                    if (
+                      apiRetry &&
+                      (asyncTasks.autonomousTurnOpen ||
+                        noTurnOwnsCycle() ||
+                        this.runsAutonomousCycle(params.sessionId))
+                    ) {
+                      await apiRetry.clear();
+                    }
                     if (asyncTasks.autonomousTurnOpen) {
                       await asyncTasks.autonomousTurnEnded("completed");
                     }

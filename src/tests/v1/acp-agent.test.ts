@@ -13111,16 +13111,19 @@ describe("stop reason propagation", () => {
         },
       ],
       ["assistant", createAssistantError(undefined, "OK")],
-    ] as const)("clears on the first %s output before settlement", async (_, recovery) => {
+    ] as const)("clears on root %s output and ignores a streaming child", async (_, recovery) => {
       const { agent, updates } = await retryClient();
       const frames = new Pushable<unknown>();
       injectGeneratorSession(agent, async function* (input) {
         yield userEcho((await input[Symbol.asyncIterator]().next()).value);
         yield retry;
-        yield recovery;
+        yield { ...recovery, uuid: randomUUID(), parent_tool_use_id: "toolu_child" };
         yield* frames;
       });
       const response = agent.prompt(prompt);
+      await frames.drained();
+      expect(updates).toEqual([expect.objectContaining({ active: true })]);
+      frames.push(recovery);
       await frames.drained();
       expect(updates).toEqual([expect.objectContaining({ active: true }), cleared]);
       frames.push(successfulResultMessage());
@@ -13128,6 +13131,39 @@ describe("stop reason propagation", () => {
       await response;
       expect(updates).toHaveLength(2);
     });
+
+    it.each([true, false])(
+      "clears at the autonomous cycle's own idle with autonomousTurns=%s",
+      async (autonomousTurns) => {
+        const { agent, updates } = await retryClient({
+          _meta: { claudeCode: { apiRetry: true, autonomousTurns } },
+        });
+        const idle = () => ({
+          type: "system",
+          subtype: "session_state_changed",
+          state: "idle",
+          uuid: randomUUID(),
+          session_id: sessionId,
+        });
+        const frames = new Pushable<unknown>();
+        injectGeneratorSession(agent, async function* (input) {
+          yield userEcho((await input[Symbol.asyncIterator]().next()).value);
+          yield successfulResultMessage();
+          yield createAssistantError(undefined, "Autonomous follow-up");
+          yield retry;
+          yield idle(); // The previous prompt's result still owed this idle.
+          yield* frames;
+        });
+        await agent.prompt(prompt);
+        await frames.drained();
+        expect(updates).toEqual([expect.objectContaining({ active: true })]);
+        frames.push(idle());
+        await frames.drained();
+        expect(updates).toEqual([expect.objectContaining({ active: true }), cleared]);
+        frames.end();
+        await agent.sessions[sessionId].consumer;
+      },
+    );
 
     it.each(["cancel", "EOF", "error", "idle"])("clears on %s without a result", async (end) => {
       const { agent, updates } = await retryClient();
