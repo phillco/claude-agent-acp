@@ -12992,6 +12992,171 @@ describe("stop reason propagation", () => {
     },
   );
 
+  describe("claudeCode.apiRetry", () => {
+    const sessionId = "test-session";
+    const prompt = { sessionId, prompt: [{ type: "text" as const, text: "test" }] };
+    const retry = {
+      type: "system",
+      subtype: "api_retry",
+      attempt: 2,
+      max_retries: 10,
+      error_status: 529,
+      error: "overloaded",
+      retry_delay_ms: 8_000,
+      uuid: randomUUID(),
+      session_id: sessionId,
+    };
+    const cleared = { sessionUpdate: "api_retry_update", active: false };
+
+    async function retryClient(
+      capabilities: ClientCapabilities = { _meta: { claudeCode: { apiRetry: true } } },
+    ) {
+      const updates: AcpSessionNotification["update"][] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async ({ update }: AcpSessionNotification) => {
+            if (update.sessionUpdate === "api_retry_update") updates.push(update);
+          },
+        } as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+      await initializeClient(agent, capabilities);
+      return { agent, updates };
+    }
+
+    it.each([{}, airSessionFailureCapabilities, { _meta: { claudeCode: { apiRetry: "true" } } }])(
+      "sends neither warning nor clear without explicit opt-in %j",
+      async (capabilities) => {
+        const { agent, updates } = await retryClient(capabilities);
+        injectSession(agent, [retry, successfulResultMessage()]);
+        await agent.prompt(prompt);
+        expect(updates).toEqual([]);
+      },
+    );
+
+    it.each([401, 403])("skips the initial HTTP %i credential check", async (error_status) => {
+      const { agent, updates } = await retryClient();
+      injectSession(agent, [
+        { ...retry, attempt: 1, error_status, error: "authentication_failed" },
+        successfulResultMessage(),
+      ]);
+      await agent.prompt(prompt);
+      expect(updates).toEqual([]);
+    });
+
+    it("updates the live retry before the echo and clears once at the result", async () => {
+      const { agent, updates } = await retryClient();
+      const frames = new Pushable<unknown>();
+      injectGeneratorSession(agent, async function* (input) {
+        const { value } = await input[Symbol.asyncIterator]().next();
+        yield retry;
+        yield {
+          ...retry,
+          uuid: randomUUID(),
+          attempt: 1,
+          max_retries: 1,
+          error_status: null,
+          error: "unknown",
+          retry_delay_ms: 0,
+          no_response: { waited_ms: 180_000, retry_wait_ms: 600_000 },
+        };
+        yield userEcho(value);
+        yield* frames;
+      });
+      const response = agent.prompt(prompt);
+      await frames.drained();
+      expect(updates).toEqual([
+        {
+          sessionUpdate: "api_retry_update",
+          active: true,
+          attempt: 2,
+          maxRetries: 10,
+          errorStatus: 529,
+          error: "overloaded",
+          retryDelayMs: 8_000,
+          text: "Retrying (2/10) · HTTP 529 (overloaded) · wait 8s",
+        },
+        {
+          sessionUpdate: "api_retry_update",
+          active: true,
+          attempt: 1,
+          maxRetries: 1,
+          error: "unknown",
+          noResponse: true,
+          retryDelayMs: 0,
+          text: "Retrying (1/1) · No response after 180s · waiting up to 600s",
+        },
+      ]);
+      frames.push(successfulResultMessage());
+      await response;
+      expect(updates[2]).toEqual(cleared);
+      frames.end();
+      await agent.sessions[sessionId].consumer;
+      expect(updates).toHaveLength(3);
+    });
+
+    it.each([
+      [
+        "stream",
+        {
+          type: "stream_event",
+          parent_tool_use_id: null,
+          session_id: sessionId,
+          uuid: randomUUID(),
+          event: {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "OK" },
+          },
+        },
+      ],
+      ["assistant", createAssistantError(undefined, "OK")],
+    ] as const)("clears on the first %s output before settlement", async (_, recovery) => {
+      const { agent, updates } = await retryClient();
+      const frames = new Pushable<unknown>();
+      injectGeneratorSession(agent, async function* (input) {
+        yield userEcho((await input[Symbol.asyncIterator]().next()).value);
+        yield retry;
+        yield recovery;
+        yield* frames;
+      });
+      const response = agent.prompt(prompt);
+      await frames.drained();
+      expect(updates).toEqual([expect.objectContaining({ active: true }), cleared]);
+      frames.push(successfulResultMessage());
+      frames.end();
+      await response;
+      expect(updates).toHaveLength(2);
+    });
+
+    it.each(["cancel", "EOF", "error", "idle"])("clears on %s without a result", async (end) => {
+      const { agent, updates } = await retryClient();
+      const frames = new Pushable<unknown>();
+      injectGeneratorSession(agent, async function* (input) {
+        yield userEcho((await input[Symbol.asyncIterator]().next()).value);
+        yield retry;
+        yield* frames;
+        if (end === "error") throw new Error("connection lost");
+      });
+      const response = agent.prompt(prompt);
+      await frames.drained();
+      const consumer = agent.sessions[sessionId].consumer;
+      if (end === "cancel") {
+        await agent.cancel({ sessionId });
+        expect(updates.at(-1)).toEqual(cleared);
+        frames.push({ ...retry, attempt: 3, uuid: randomUUID() });
+      }
+      if (end === "idle") {
+        frames.push({ type: "system", subtype: "session_state_changed", state: "idle" });
+      }
+      frames.end();
+      if (end === "error" || end === "idle") await expect(response).rejects.toThrow();
+      else await response;
+      await consumer;
+      expect(updates).toEqual([expect.objectContaining({ active: true }), cleared]);
+    });
+  });
+
   it("updates an api retry warning into the terminal failure", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(

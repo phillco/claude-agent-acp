@@ -471,14 +471,14 @@ function retrySeconds(ms: number): string {
   return `${Math.max(1, Math.round(ms / 1000))}s`;
 }
 
-/** The wait before the next attempt: `0` → `"now"`, `8000` → `"in 8s"`, and
- *  from 120 s whole minutes rounded up: `1_800_000` → `"in 30m"`. The CLI sends
+/** The wait before the next attempt, in seconds or from 120 s whole minutes
+ *  rounded up. No duration means the retry is immediate. The CLI sends
  *  `0` for a `no_response` retry and minutes for a background rate-limit wait. */
-function nextAttemptDelay(ms: number): string {
+function retryDelay(ms: number): string | undefined {
   const seconds = Math.round(ms / 1000);
-  if (seconds <= 0) return "now";
-  if (seconds < 120) return `in ${seconds}s`;
-  return `in ${Math.ceil(ms / 60_000)}m`;
+  if (seconds <= 0) return undefined;
+  if (seconds < 120) return `${seconds}s`;
+  return `${Math.ceil(ms / 60_000)}m`;
 }
 
 /** Plain-English names of the SDK error kinds. `unknown` has none: it adds
@@ -514,10 +514,20 @@ function apiRetryCause(message: ApiRetryWarningInput): string {
     kind === "unknown"
       ? undefined
       : (RETRY_ERROR_KIND_LABELS[kind] ?? String(kind).replaceAll("_", " "));
-  if (message.error_status !== null) {
-    return `HTTP ${message.error_status}${label ? ` (${label})` : ""}.`;
+  if (message.error_status != null) {
+    return `HTTP ${message.error_status}${label ? ` (${label})` : ""}`;
   }
-  return label ? `No HTTP status (${label}).` : "Connection error: no HTTP response.";
+  return label ? `No HTTP status (${label})` : "Connection error: no HTTP response";
+}
+
+/** Live retry status. The first-byte timeout and the backoff are separate waits. */
+export function apiRetryText(message: ApiRetryWarningInput): string {
+  const timeout = message.no_response;
+  const cause = timeout
+    ? `No response after ${retrySeconds(timeout.waited_ms)} · waiting up to ${retrySeconds(timeout.retry_wait_ms)}`
+    : apiRetryCause(message);
+  const delay = typeof message.retry_delay_ms === "number" && retryDelay(message.retry_delay_ms);
+  return `Retrying (${message.attempt}/${message.max_retries}) · ${cause}${delay ? ` · wait ${delay}` : ""}`;
 }
 
 /** The title and the `details` of an `api_retry` warning. The title says the
@@ -540,8 +550,11 @@ export function apiRetryWarning(message: ApiRetryWarningInput): {
     message.error_status === null
       ? `Reconnecting to Claude, attempt ${message.attempt} of ${message.max_retries}.${noResponse}`
       : `Retrying Claude, attempt ${message.attempt} of ${message.max_retries}.${noResponse}`;
-  const delay = nextAttemptDelay(message.retry_delay_ms);
-  return { title, details: `${apiRetryCause(message)} Next attempt ${delay}.` };
+  const delay = retryDelay(message.retry_delay_ms);
+  return {
+    title,
+    details: `${apiRetryCause(message)}. Next attempt ${delay ? `in ${delay}` : "now"}.`,
+  };
 }
 
 /** How a failed request was answered: its HTTP status, and Claude Code's text for the failure. */

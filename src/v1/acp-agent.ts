@@ -518,6 +518,7 @@ import {
   readContextUsage,
 } from "../context-window.js";
 import { clientSupportsDecodeTiming, DecodeTimer } from "../decode-timing.js";
+import { ApiRetryReporter, clientSupportsApiRetry } from "../api-retry.js";
 import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import {
   STARTUP_FAILURE_RESULTS_ENV,
@@ -1465,6 +1466,7 @@ export type Session = {
   /** Session-owned async task controller. Prompt cancellation intentionally
    *  does not finish it because background work may outlive a prompt. */
   asyncTaskRuntime?: AsyncTaskRuntime;
+  apiRetry?: ApiRetryReporter;
   /** The consumer's compaction lifecycle, exposed so the PostCompact hook can
    *  hand it the retained summary. */
   contextCompaction?: ContextCompactionLifecycle;
@@ -4151,6 +4153,15 @@ export class ClaudeAcpAgent {
     const routedNotificationClient = { sessionUpdate: sendUpdate } as unknown as AcpClient;
     session.nativeSubagentDeliver = sendUpdate;
 
+    const apiRetry = clientSupportsApiRetry(this.clientCapabilities)
+      ? new ApiRetryReporter(
+          (update) => sendUpdate({ sessionId: params.sessionId, update }),
+          (error) =>
+            this.logger.error(`Session ${params.sessionId}: api_retry_update failed`, error),
+        )
+      : undefined;
+    session.apiRetry = apiRetry;
+
     const finishLifecycle = async (
       nativeState: "completed" | "failed" | "cancelled",
       asyncState: "failed" | "stopped",
@@ -4158,6 +4169,7 @@ export class ClaudeAcpAgent {
       // Whether Claude Code can keep the subagents running (see `finishAll`).
       { mayStillRun = false }: { mayStillRun?: boolean } = {},
     ): Promise<void> => {
+      if (apiRetry) await apiRetry.clear();
       await compaction.interrupt();
       // The query ended, and its background commands with it. Before the
       // subagents end: a subagent's terminal is on its session.
@@ -5050,6 +5062,7 @@ export class ClaudeAcpAgent {
         ? "cancelled"
         : "notReported",
     ) => {
+      if (apiRetry) await apiRetry.clear();
       const turn = session.activeTurn;
       if (!turn || turn.settled || turn.settling) {
         return;
@@ -5194,6 +5207,7 @@ export class ClaudeAcpAgent {
       title?: string,
       resetsAt?: string,
     ) => {
+      if (apiRetry) await apiRetry.clear();
       if (!session.cancelled) {
         // The turn ends with an error: its list row shows `error`.
         session.lastTurnFailed = true;
@@ -5584,6 +5598,7 @@ export class ClaudeAcpAgent {
           continue;
         }
 
+        if (apiRetry?.endsRetry(message)) await apiRetry.clear();
         this.startAutonomousCycle(params.sessionId, session, message);
 
         // From CLI 2.1.270 the state stays `running` while background agents
@@ -6389,6 +6404,16 @@ export class ClaudeAcpAgent {
                 const retryTurn =
                   session.activeTurn ??
                   (asyncTasks.autonomousTurnOpen ? undefined : firstUnsettledQueuedTurn());
+                // After a cancel the next prompt can retry before its echo
+                // resets session.cancelled. Ignore late retries of the stopped work.
+                if (
+                  apiRetry &&
+                  !session.queryClosed &&
+                  (!session.cancelled ||
+                    (retryTurn && !session.cancelledPrompts?.has(retryTurn.promptUuid)))
+                ) {
+                  await apiRetry.publish(message);
+                }
                 await publishSessionFailure(kind, {
                   turnId: retryTurn?.promptUuid,
                   ...apiRetryWarning(message),
@@ -8277,6 +8302,7 @@ export class ClaudeAcpAgent {
     }
     for (const turn of session.turnQueue ?? []) turn.localCommandAbort?.abort();
     session.pendingExitPlanModeInterruption = undefined;
+    if (session.apiRetry) await session.apiRetry.clear();
     // The stream already ended (see closeQueryStream): every in-flight turn was
     // settled when it closed, and there is no live query to interrupt. Calling
     // query.interrupt() on a finished iterator could reject and surface from
@@ -8645,6 +8671,7 @@ export class ClaudeAcpAgent {
       return;
     }
     session.queryClosed = true;
+    void session.apiRetry?.clear();
     for (const [sessionId, candidate] of Object.entries(this.sessions)) {
       if (candidate !== session) continue;
       // Its list row now shows what the registry and the transcript tell.

@@ -9,6 +9,7 @@ import {
   clientSupportsAirCapability,
   isAirClient,
 } from "./air-extension.js";
+import type { ApiRetryUpdate } from "./api-retry.js";
 
 export { AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY } from "./air-extension.js";
 
@@ -173,6 +174,7 @@ export type AsyncTaskStateUpdate = {
 
 export type AcpSessionUpdate =
   | SessionNotification["update"]
+  | ApiRetryUpdate
   | SubagentSpawnedUpdate
   | SubagentStateUpdate
   | AsyncTaskSpawnedUpdate
@@ -198,7 +200,7 @@ export function clientSupportsSubagents(capabilities?: ClientCapabilities | null
   return clientSupportsAirCapability(capabilities, AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY);
 }
 
-/** The cast that AIR's draft updates and the async task updates need. */
+/** Adapter extensions add updates outside the SDK's closed union. */
 export function asSdkSessionNotification(
   notification: AcpSessionNotification,
 ): SessionNotification {
