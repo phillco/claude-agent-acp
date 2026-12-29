@@ -4776,17 +4776,22 @@ export class ClaudeAcpAgent {
 
     /** Registers a settled subagent again when the SDK resumes it without a
      *  new `task_started`. The active turn is the one that resumed it, so it
-     *  can hold on the same terms as the spawning turn. A repeated resume signal
-     *  finds the subagent live and changes nothing. */
-    const resumeLiveTask = (taskId: string) => {
-      if (session.liveBackgroundTasks.has(taskId)) return;
-      const settled = session.resumableSubagents?.get(taskId);
+     *  can hold on the same terms as the spawning turn. Both resume signals
+     *  contribute to progress attribution even when the task is already live. */
+    const resumeLiveTask = (taskId: string, toolUseId?: string, runId?: string) => {
+      const live = session.liveBackgroundTasks.get(taskId);
+      const task = live ?? session.resumableSubagents?.get(taskId);
+      if (task && !isResumableSubagent(session, task)) return;
       // Claude Code always resumes a subagent in the background.
-      if (settled) {
-        registerLiveTask(taskId, settled.parentToolUseId, settled.isSubagent, {
+      if (task && !live) {
+        registerLiveTask(taskId, task.parentToolUseId, task.isSubagent, {
           backgrounded: true,
-          taskType: settled.taskType,
+          taskType: task.taskType,
         });
+      }
+      // Progress or a SendMessage result can precede the first task_started.
+      if (task || toolUseId || subagentProgress?.has(taskId)) {
+        return subagentProgress?.startRun(taskId, toolUseId, runId);
       }
     };
 
@@ -6393,10 +6398,7 @@ export class ClaudeAcpAgent {
                 ) {
                   // The SDK can resume a finished subagent under the same
                   // agent id without a new task_started.
-                  resumeLiveTask(message.task_id);
-                  if (subagentProgress && message.run_id) {
-                    await subagentProgress.startRun(message.task_id, undefined, message.run_id);
-                  }
+                  await resumeLiveTask(message.task_id, undefined, message.run_id);
                   await subagents.taskResumed(
                     message.task_id,
                     sendUpdate,
@@ -7941,10 +7943,7 @@ export class ClaudeAcpAgent {
                 // In the RFD form the result can arrive after the run it
                 // started ended, and then resumes nothing.
                 if (!subagents.isEndedDelegation(resumedAgentId, resume?.toolUseId)) {
-                  resumeLiveTask(resumedAgentId);
-                  if (subagentProgress && resume?.toolUseId) {
-                    await subagentProgress.startRun(resumedAgentId, resume.toolUseId);
-                  }
+                  await resumeLiveTask(resumedAgentId, resume?.toolUseId);
                   await subagents.sendMessageResumed(
                     resumedAgentId,
                     sendUpdate,

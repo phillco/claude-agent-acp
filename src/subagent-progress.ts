@@ -35,7 +35,8 @@ type TaskRegistry = {
 };
 
 export class SubagentProgressReporter {
-  // A SendMessage result can identify the delegation before its first summary.
+  // Before the first summary, the running patch and SendMessage result
+  // supply the run and tool IDs in either order.
   private readonly active = new Map<string, Partial<Progress>>();
   private pending = Promise.resolve();
   private closed = false;
@@ -44,6 +45,10 @@ export class SubagentProgressReporter {
     private readonly send: (update: SubagentProgressUpdate) => Promise<void>,
     private readonly logError: (error: unknown) => void,
   ) {}
+
+  has(taskId: string): boolean {
+    return this.active.has(taskId);
+  }
 
   async taskProgress(message: SDKTaskProgressMessage, tasks: TaskRegistry): Promise<void> {
     if (!message.summary) return;
@@ -108,11 +113,12 @@ export class SubagentProgressReporter {
     ) {
       await this.clear(taskId);
     }
-    if (this.closed) return;
     const current = this.active.get(taskId);
-    if (!current && toolUseId) this.active.set(taskId, { toolUseId, runId });
-    // A running patch can identify the run after the SendMessage result.
-    if (current && !current.summary) current.runId ??= runId;
+    if (this.closed || current?.summary) return;
+    this.active.set(taskId, {
+      toolUseId: toolUseId ?? current?.toolUseId,
+      runId: runId ?? current?.runId,
+    });
   }
 
   clear(taskId: string): Promise<void> {

@@ -26301,9 +26301,22 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       expect(beforeEnd).toStrictEqual([update(), cleared]);
     });
 
+    const runningPatch = { ...taskUpdated("running"), run_id: "run-2" };
+    const resultFirst = [sendMessageCall(), sendMessageResult(), runningPatch];
+    const patchFirst = [sendMessageCall(), runningPatch, sendMessageResult()];
+
+    it("clears early progress on a new running patch without a task_started", async () => {
+      const { beforeEnd } = await run([
+        { ...progress(), subagent_type: "Explore", tool_use_id: "toolu_agent-1" },
+        runningPatch,
+      ]);
+      expect(beforeEnd).toStrictEqual([update(), cleared]);
+    });
+
     it.each([
-      ["SendMessage", [sendMessageCall(), sendMessageResult()], {}],
-      ["the first progress frame", [], { tool_use_id: "toolu_send" }],
+      ["SendMessage before the running patch", resultFirst, {}],
+      ["SendMessage after the running patch", patchFirst, {}],
+      ["the first progress frame", [runningPatch], { tool_use_id: "toolu_send" }],
     ] as const)(
       "keeps the delegation from %s when later summaries omit the tool ID",
       async (_, resume, ids) => {
@@ -26312,7 +26325,6 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
           started(),
           taskUpdated("completed"),
           ...resume,
-          { ...taskUpdated("running"), run_id: "run-2" },
           { ...next(), ...ids },
           next(),
           { ...next(), summary: "Writing tests" },
@@ -26327,17 +26339,25 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       },
     );
 
-    it("doesn't carry a SendMessage ID into a newer run when the first resume had no summary", async () => {
-      const { beforeEnd } = await run([
-        started(),
-        taskUpdated("completed"),
-        sendMessageCall(),
-        sendMessageResult(),
-        { ...taskUpdated("running"), run_id: "run-2" },
-        progress(taskId, "run-3"),
-      ]);
-      expect(beforeEnd).toStrictEqual([update(taskId, "Reading files", "run-3")]);
-    });
+    it.each([
+      ["before", resultFirst],
+      ["after", patchFirst],
+    ] as const)(
+      "doesn't carry the SendMessage ID into a newer run when its result comes %s the running patch",
+      async (_, resume) => {
+        const { beforeEnd } = await run([
+          started(),
+          taskUpdated("completed"),
+          ...resume,
+          progress(taskId, "run-3"),
+          { ...taskUpdated("completed"), run_id: "run-3" },
+        ]);
+        expect(beforeEnd).toStrictEqual([
+          update(taskId, "Reading files", "run-3"),
+          update(taskId, "", "run-3"),
+        ]);
+      },
+    );
 
     it("recognizes a resumed local_agent without a subagent_type", async () => {
       const { beforeEnd } = await run([
